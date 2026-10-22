@@ -8,7 +8,7 @@ from numpy import array
 
 
 class Dataset(grain.sources.RandomAccessDataSource):
-    def __init__(self, dataset: str | Array, train: bool = True):
+    def __init__(self, dataset: str | Array | dict, train: bool = True):
         if type(dataset) == "str":
             dir = os.path.dirname(os.path.realpath(__file__))
             data_dir = os.path.join(dir, "../data/")
@@ -22,14 +22,14 @@ class Dataset(grain.sources.RandomAccessDataSource):
             self._data = dataset
 
     def __getitem__(self, index):
-        return self._data[index]
+        return jax.tree_util.tree_map(lambda a: a[index], self._data)
 
     def __len__(self):
-        return self._data.shape[0]  # ignore: typing
+        return len(jax.tree_util.tree_leaves(self._data)[0])
 
 
 def dataloader(
-    data: str | Array,
+    data: str | Array | dict,
     train: bool = True,
     num_epochs: int | None = None,
     batch_size: int = 16,
@@ -53,7 +53,7 @@ def dataloader(
 
     devices = jax.devices()
     if len(devices) > 1:
-        mesh = jax.sharding.Mesh(array(devices), axis_names=("data"))
+        mesh = jax.sharding.Mesh(array(devices), axis_names=("data",))
         d = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
     else:
         d = devices[0]
