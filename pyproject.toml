@@ -1,0 +1,25 @@
+[project]
+name = "jaxtsgbench"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Aidan-Jared", email = "AidanJared42@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "equinox>=0.13.8",
+    "grain>=0.2.18",
+    "jax[cuda13]>=0.11.2",
+    "optax>=0.2.8",
+    "pbar>=1.0",
+    "scikit-learn>=1.9.1",
+    "tqdm>=4.70.1",
+]
+
+[project.scripts]
+jaxtsgbench = "jaxtsgbench:main"
+
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13.0"]
+build-backend = "uv_build"
