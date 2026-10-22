@@ -1,0 +1,66 @@
+import os
+
+import grain
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array
+from numpy import array
+
+
+class Dataset(grain.sources.RandomAccessDataSource):
+    def __init__(self, dataset: str | Array, train: bool = True):
+        if type(dataset) == "str":
+            dir = os.path.dirname(os.path.realpath(__file__))
+            data_dir = os.path.join(dir, "../data/")
+            data = os.path.join(data_dir, "ori/")
+            if train:
+                path = f"{data}{dataset}/{dataset}_train.npy"
+            else:
+                path = f"{data}{dataset}/{dataset}_valid.npy"
+            self._data = jnp.load(path)
+        elif type(dataset) == jnp.array:
+            self._data = dataset
+
+    def __getitem__(self, index):
+        return self._data[index]
+
+    def __len__(self):
+        return self._data.shape[0]  # ignore: typing
+
+
+def dataloader(
+    data: str | Array,
+    train: bool = True,
+    num_epochs: int | None = None,
+    batch_size: int = 16,
+    seed: int | None = 0,
+):
+    source = Dataset(data, train=train)
+    ds = grain.MapDataset.source(source)
+    if seed is None:
+        ds = (
+            ds.repeat(num_epochs=num_epochs)
+            .batch(batch_size=batch_size, drop_remainder=True)
+            .to_iter_dataset()
+        )
+    else:
+        ds = (
+            ds.shuffle(seed=seed)
+            .repeat(num_epochs=num_epochs)
+            .batch(batch_size=batch_size, drop_remainder=True)
+            .to_iter_dataset()
+        )
+
+    devices = jax.devices()
+    if len(devices) > 1:
+        mesh = jax.sharding.Mesh(array(devices), axis_names=("data"))
+        d = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    else:
+        d = devices[0]
+
+    return grain.experimental.device_put(
+        ds=ds,
+        device=d,
+        cpu_buffer_size=4,
+        device_buffer_size=2,
+    )
