@@ -180,7 +180,7 @@ def train_TS2Vec(
     *,
     seed: int,
     key: PRNGKeyArray,
-):
+) -> TS2Encoder:
     assert train_data.ndim == 3
 
     if n_iters is None and n_epochs is None:
@@ -207,7 +207,6 @@ def train_TS2Vec(
     loss_log = []
 
     while True:
-        batch = 0
         if (n_epochs is not None and epoch >= n_epochs) or (
             n_iters is not None and epoch >= n_iters
         ):
@@ -280,7 +279,7 @@ def train_TS2Vec(
         cum_loss /= batch
         loss_log.append(cum_loss)
         epoch += 1
-    return loss_log
+    return model
 
 
 def eval_with_pooling(
