@@ -6,24 +6,6 @@ from jaxtyping import Array
 from functools import partial
 
 
-def _distribution(x: Array, axis=0) -> tuple[Array, Array]:
-    return x.mean(axis), jnp.cov(x, rowvar=False)
-
-
-def fid(X: Array, X_syn: Array) -> Array:
-    mu1, sigma1 = _distribution(X)
-    mu2, sigma2 = _distribution(X_syn)
-
-    ssdif = jnp.sum((mu1 - mu2) ** 2)
-
-    covmean = jax.scipy.linalg.sqrtm(sigma1 @ sigma2)
-
-    if jnp.iscomplexobj(covmean):
-        covmean = jnp.real(covmean)
-
-    return ssdif + jnp.trace(sigma1 + sigma2 - 2.0 * covmean)
-
-
 def ed(X: Array, X_syn: Array) -> Array:
     n_sample = X.shape[0]
     n_series = X.shape[2]
@@ -42,26 +24,6 @@ def ed(X: Array, X_syn: Array) -> Array:
     distance_eu = jnp.array(distance_eu)
 
     return distance_eu.mean()
-
-
-def _bit_length(x: float):
-    x = jnp.asarray(x)
-    nbits = jnp.iinfo(x.dtype).bits
-    return nbits - jax.lax.clz(jnp.abs(x))
-
-
-def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
-    def _auto(x: Array):
-        x = x - x.mean(axis=1, keepdims=True)
-        n_fft = 1 << _bit_length(2.0 * x.shape[1] - 1)
-        F = jnp.fft.rfft(x, n=n_fft, axis=1)
-        acov = jnp.fft.irfft(F * jnp.conj(F), n=n_fft, axis=1)[:, : max_lag + 1, :]
-        return (acov / acov[:, :1, :] + 1e-9).mean(0)
-
-    real_ac = _auto(X)
-    syn_ac = _auto(X_syn)
-
-    return jnp.mean((real_ac - syn_ac) ** 2)
 
 def skew_kurt(x: Array, axis=1) -> tuple[Array, Array]:
     mu = x.mean(axis, keepdims=True)

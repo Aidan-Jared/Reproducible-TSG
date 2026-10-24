@@ -81,8 +81,22 @@ def alpha_p(
     )
 
 
-def fid(X: Array, X_syn: Array):
-    pass
+def _distribution(x: Array, axis=0) -> tuple[Array, Array]:
+    return x.mean(axis), jnp.cov(x, rowvar=False)
+
+
+def fid(X: Array, X_syn: Array) -> Array:
+    mu1, sigma1 = _distribution(X)
+    mu2, sigma2 = _distribution(X_syn)
+
+    ssdif = jnp.sum((mu1 - mu2) ** 2)
+
+    covmean = jax.scipy.linalg.sqrtm(sigma1 @ sigma2)
+
+    if jnp.iscomplexobj(covmean):
+        covmean = jnp.real(covmean)
+
+    return ssdif + jnp.trace(sigma1 + sigma2 - 2.0 * covmean)
 
 
 def _rnn_eval(
