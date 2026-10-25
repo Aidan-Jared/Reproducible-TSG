@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 from numpy import array
+from pyprojroot import here
 
 
 class Dataset(grain.sources.RandomAccessDataSource):
@@ -64,3 +65,24 @@ def dataloader(
         cpu_buffer_size=4,
         device_buffer_size=2,
     )
+
+
+def load(
+    dataset: int, type: str = "real", model: str | None = None
+) -> tuple[Array, Array] | Array | None:
+
+    assert type in {"real", "syn", "synthetic", "generated"}
+
+    if type == "real":
+        path = next(here("data").glob(f"D{dataset}/D{dataset}*train.npy"))
+        train = jnp.load(str(path))
+
+        path = next(here("data").glob(f"D{dataset}/D{dataset}*valid.npy"))
+
+        valid = jnp.load(str(path))
+        return train, valid
+
+    if type in {"syn", "synthetic", "generated"}:
+        assert model is not None, "must provide model"
+        path = next(here("data").glob(f"D{dataset}/syn/{model}.npy"))
+        return jnp.load(path)

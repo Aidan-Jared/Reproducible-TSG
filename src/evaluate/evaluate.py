@@ -1,9 +1,11 @@
+import datetime
 from typing import assert_type
+
 import jax
 import jax.numpy as jnp
-from .utils import *
-import datetime
 from jaxtyping import Array
+
+from .utils import *
 
 
 def evaluate(

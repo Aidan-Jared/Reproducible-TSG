@@ -11,14 +11,13 @@ dependencies = [
     "equinox>=0.13.8",
     "grain>=0.2.18",
     "jax[cuda13]>=0.11.2",
+    "matplotlib>=3.11.2",
     "optax>=0.2.8",
     "pbar>=1.0",
+    "pyprojroot>=0.3.0",
     "scikit-learn>=1.9.1",
     "tqdm>=4.70.1",
 ]
-
-[project.scripts]
-jaxtsgbench = "jaxtsgbench:main"
 
 [build-system]
 requires = ["uv_build>=0.12.17,<0.13.0"]

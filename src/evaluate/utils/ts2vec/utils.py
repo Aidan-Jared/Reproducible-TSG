@@ -7,7 +7,7 @@ from optax import GradientTransformationExtraArgs, adamw
 from tqdm import tqdm
 
 from .ts2vec import TS2Encoder
-from src.utils.dataloader import dataloader
+from src.utils import dataloader
 
 
 def model_forward(
