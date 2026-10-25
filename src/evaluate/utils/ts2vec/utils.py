@@ -1,13 +1,13 @@
 import equinox as eqx
-import grain
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, PRNGKeyArray, PyTree
 from optax import GradientTransformationExtraArgs, adamw
 from tqdm import tqdm
 
-from .ts2vec import TS2Encoder
 from src.utils import dataloader
+
+from .ts2vec import TS2Encoder
 
 
 def model_forward(

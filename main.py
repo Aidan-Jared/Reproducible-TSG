@@ -1,13 +1,19 @@
+import argparse
+
 import jax
 import jax.numpy as jnp
+
 from src.evaluate.evaluate import *
-import argparse
+from src.utils import Dataset, dataloader
+from src.utils.data import datasets
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
     "--mode", type=str, default="evaluate", choices=["evaluate", "train"]
 )
-parser.add_argument("--dataset", type=int, default=1, choices=list(range(1, 9)))
+parser.add_argument(
+    "--dataset", type=str, default="dodgers_loop", choices=datasets.keys()
+)
 
 parser.add_argument("--model", type=str, default="TimeGAN")
 
@@ -17,6 +23,7 @@ args = parser.parse_args()
 
 
 def main():
+    dataset = Dataset(name=args.dataset)
     if args.mode == "train":
         print("not implimented yet")
         return
