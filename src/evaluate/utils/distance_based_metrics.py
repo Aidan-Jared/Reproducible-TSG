@@ -1,9 +1,8 @@
-import statistics
-from numpy.random import random_sample
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array
-from functools import partial
+
+from .utils import _skew, _kur
 
 
 def ed(X: Array, X_syn: Array) -> Array:
@@ -25,19 +24,9 @@ def ed(X: Array, X_syn: Array) -> Array:
 
     return distance_eu.mean()
 
-def skew_kurt(x: Array, axis=1) -> tuple[Array, Array]:
-    mu = x.mean(axis, keepdims=True)
-    c = x - mu
-    m2 = (c**2).mean(axis)
-    m3 = (c**3).mean(axis)
-    m4 = (c**4).mean(axis)
-    skew = m3 / m2**1.5
-    kurt = m4 / m2**2 - 3.0
-    return skew, kurt
-
 
 def _ts_features(x: Array):
-    (skew, kurt) = skew_kurt(x)
+    (skew, kurt) = _skew(x), _kur(x)
 
     return jnp.concatenate(
         [

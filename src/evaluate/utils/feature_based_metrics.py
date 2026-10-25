@@ -2,6 +2,8 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
+from .utils import _center, _skew, _kur
+
 
 def _bit_length(x: float):
     x = jnp.asarray(x)
@@ -75,7 +77,7 @@ def mdd(X: Array, X_syn: Array, n_bins: int = 50) -> Array:
 
 def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
     def _acf(x: Array, max_lag: int):
-        x = x - x.mean((0, 1))
+        x = _center(x)
         std = jnp.var(x, axis=(0, 1))
 
         acf = []
@@ -98,31 +100,13 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
     return acf_syn - acf_real
 
 
-def _center(x):
-    return x - x.mean((0, 1), keepdims=True)
-
-
 def sd(X, X_syn) -> float:
-    def _skew(x):
-        x = _center(x)
-        x3 = jnp.pow(x, 3).mean((0, 1), keepdims=True)
-        x3_std = jnp.pow(x.std((0, 1), keepdims=True), 3)
-        return (x3 / x3_std)[0, 0]
-
     skew_real = _skew(X)
     skew_syn = _skew(X_syn)
-
     return jnp.mean(skew_syn - skew_real).item()
 
 
 def kd(X: Array, X_syn: Array) -> float:
-    def _kur(x):
-        x = _center(x)
-        x4 = jnp.pow(x, 4).mean((0, 1), keepdims=True)
-        x4_std = jnp.pow(x.var((0, 1), keepdims=True), 2)
-        return ((x4 / x4_std) - 3)[0, 0]
-
     kur_real = _kur(X)
     kur_syn = _kur(X_syn)
-
     return jnp.mean(kur_syn - kur_real).item()

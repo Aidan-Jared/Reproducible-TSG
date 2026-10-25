@@ -1,3 +1,113 @@
+from typing import assert_type
 import jax
 import jax.numpy as jnp
-from .ts2vec import build_TS2Vec, encode_TS2Vec, train_TS2Vec
+from .utils import *
+import datetime
+from jaxtyping import Array
+
+
+def evaluate(
+    X: Array,
+    X_syn: Array,
+    metrics: list | None = None,
+    *,
+    seed: int = 0,
+    runs: int = 5,
+):
+    if metrics is None:
+        metrics = [
+            "discriminative_score",
+            "predictive_score",
+            "FID",
+            "MDD",
+            "ACD",
+            "SD",
+            "KD",
+            "ED",
+            "DTW",
+            "t-SNE",
+            "Distribution",
+            "alpha_p",
+            "autocorrelation",
+            "acs",
+        ]
+    key = jax.random.PRNGKey(seed)
+    # print(f"Evaluating{holder}")
+    now = datetime.datetime.now(datetime.UTC)
+
+    assert_type(X, Array)
+    assert_type(X_syn, Array)
+
+    assert X.shape == X_syn.shape, "X and X_syn should be the same shape"
+
+    results = {}
+
+    # model-based
+    if ["FID", "alpha_p", "discriminative_score", "predictive_score"] in metrics:
+        print("=" * 100)
+        print("runing model based evaluations")
+        print("=" * 100)
+    key, subkey = jax.random.split(key)
+    results.update(
+        rnn_models(
+            X,
+            X_syn,
+            metrics,
+            cell_type="lstm",
+            runs=runs,
+            iterations=2000,
+            batch_size=128,
+            key=subkey,
+        )
+    )
+
+    key, subkey = jax.random.split(key)
+    results.update(
+        ts2vec_metrics(
+            X,
+            X_syn,
+            metrics,
+            runs=runs,
+            batch_size=8,
+            lr=0.001,
+            output_dims=100,
+            depth=10,
+            n_epochs=None,
+            n_iters=None,
+            temporal_unit=0,
+            max_train_length=3000,
+            key=subkey,
+        )
+    )
+
+    # feature-based
+    if "MDD" in metrics:
+        print("caluculating mdd")
+        results["MDD"] = mdd(X, X_syn, n_bins=50)
+    if "ACD" in metrics:
+        print("caluculating acd")
+        results["ACD"] = acd(X, X_syn, max_lag=64)
+    if "SD" in metrics:
+        print("caluculating sd")
+        results["SD"] = sd(X, X_syn)
+    if "KD" in metrics:
+        print("caluculating kd")
+        results["KD"] = kd(X, X_syn)
+    if "autocorrelation" in metrics:
+        print("caluculating autocorrelation")
+        results["autocorrelation"] = autocorrelation(X, X_syn, max_lag=4)
+
+    # distance-based measures
+    if "ED" in metrics:
+        print("calculating ed")
+        results["ED"] = ed(X, X_syn)
+    if "DTW" in metrics:
+        print("calculating dtw")
+        results["DTW"] = dtw(X, X_syn)
+    if "acs" in metrics:
+        print("calculating acs")
+        results["acs"] = acs(X, X_syn)
+
+    print("=" * 100)
+    print("Evaluation finished")
+    print("=" * 100)
