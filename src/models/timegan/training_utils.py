@@ -1,0 +1,326 @@
+import os
+import sys
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from grain import DatasetIterator
+from jaxtyping import Array, PRNGKeyArray
+from optax import adam, sigmoid_binary_cross_entropy
+
+from tqdm import tqdm
+
+from models import make_manager, restore, save
+
+sys.path.insert(0, os.getcwd())
+
+from .TimeGAN import RNNBlock, TimeGAN
+
+
+def discriminator_loss(Y_real: Array, Y_fake: Array, Y_fake_e: Array, gamma: int = 1):
+    real = jnp.mean(sigmoid_binary_cross_entropy(Y_real, jnp.ones_like(Y_real)))
+    fake = jnp.mean(sigmoid_binary_cross_entropy(Y_fake, jnp.zeros_like(Y_fake)))
+    fake_e = jnp.mean(sigmoid_binary_cross_entropy(Y_fake_e, jnp.zeros_like(Y_fake_e)))
+    return real + fake + (gamma * fake_e)
+
+
+def moment_loss(x_hat: Array, x: Array):
+    mean_hat = jnp.mean(x_hat, axis=0)
+    var_hat = jnp.var(x_hat, axis=0)
+    mean_x = jnp.mean(x, axis=0)
+    var_x = jnp.var(x, axis=0)
+    g_loss_v1 = jnp.mean(jnp.abs(jnp.sqrt(var_hat + 1e-6) - jnp.sqrt(var_x + 1e-6)))
+    g_loss_v2 = jnp.mean(jnp.abs(mean_hat - mean_x))
+    return g_loss_v1 + g_loss_v2
+
+
+def gen_loss(
+    X: Array,
+    H: Array,
+    H_hat_s: Array,
+    X_hat: Array,
+    Y_fake: Array,
+    Y_fake_e: Array,
+    gamma: int = 1,
+):
+    # adv loss
+    G_u = jnp.mean(
+        sigmoid_binary_cross_entropy(
+            Y_fake,
+            jnp.ones_like(Y_fake),
+        )
+    )
+    G_u_e = jnp.mean(
+        sigmoid_binary_cross_entropy(
+            Y_fake_e,
+            jnp.ones_like(Y_fake_e),
+        )
+    )
+
+    # super loss
+    G_s = jnp.mean((H[:, 1:, :] - H_hat_s[:, :-1, :]) ** 2)
+
+    # two moments
+    G_v = moment_loss(X_hat, X)
+
+    return G_u + (gamma * G_u_e) + 100 * jnp.sqrt(G_s) + 100 * G_v
+
+
+def emb_loss1(
+    X: Array,
+    X_tilde: Array,
+):
+
+    return 10 * jnp.sqrt(jnp.mean((X - X_tilde) ** 2))
+
+
+def emb_loss2(
+    X: Array,
+    X_tilde: Array,
+    G_s: Array,
+):
+    return emb_loss1(X, X_tilde) + 0.1 * G_s
+
+
+def emb_loss_fn(es, x):
+    emb, rec = es
+    H = jax.vmap(emb)(x)
+    X_tilde = jax.vmap(rec)(H)
+    return emb_loss1(x, X_tilde)
+
+
+def sup_loss_fn(sup, emb, x):
+    H = jax.vmap(emb)(x)
+    H_hat_s = jax.vmap(sup)(H)
+    return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
+
+
+def g_loss_fn(gs, rest, x, z, gamma=1):
+    gen, sup = gs
+    emb, rec, disc = rest
+    H = jax.vmap(emb)(x)
+    E_hat = jax.vmap(gen)(z)
+    H_hat = jax.vmap(sup)(E_hat)
+    H_hat_s = jax.vmap(sup)(H)
+    X_hat = jax.vmap(rec)(H_hat)
+    return gen_loss(
+        x, H, H_hat_s, X_hat, jax.vmap(disc)(H_hat), jax.vmap(disc)(E_hat), gamma
+    )
+
+
+def e_loss_fn(es, sup, x):
+    emb, rec = es
+    H = jax.vmap(emb)(x)
+    X_tilde = jax.vmap(rec)(H)
+    H_hat_s = jax.vmap(sup)(H)
+    G_s = jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
+    return emb_loss2(x, X_tilde, G_s)
+
+
+def d_loss_fn(disc, rest, x, z, gamma=1):
+    emb, gen, sup = rest
+    H = jax.vmap(emb)(x)
+    E_hat = jax.vmap(gen)(z)
+    H_hat = jax.vmap(sup)(E_hat)
+    return discriminator_loss(
+        jax.vmap(disc)(H), jax.vmap(disc)(H_hat), jax.vmap(disc)(E_hat), gamma
+    )
+
+
+def make_step(loss_fn, optim):
+    @eqx.filter_jit
+    def step(trainable, opt_state, *args):
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable, *args)
+        updates, opt_state = optim.update(
+            grads, opt_state, eqx.filter(trainable, eqx.is_inexact_array)
+        )
+        return eqx.apply_updates(trainable, updates), opt_state, loss
+
+    return step
+
+
+def init(optim, tree):
+    return optim.init(eqx.filter(tree, eqx.is_inexact_array))
+
+
+def train_TimeGAN(
+    train: DatasetIterator,
+    # test: DatasetIterator,
+    lr: float,
+    iterations: int,
+    print_every: int = 100,
+    *,
+    key: PRNGKeyArray,
+    **kwargs,
+):
+    keys = jax.random.split(key, 5)
+    emb = RNNBlock(
+        in_channels=kwargs["in_channels"],
+        hidden_size=kwargs["hidden_size"],
+        num_layers=kwargs["num_layers"],
+        out_size=kwargs["hidden_size"],
+        cell_type=kwargs["cell_type"],
+        key=keys[0],
+    )
+
+    rec = RNNBlock(
+        in_channels=kwargs["hidden_size"],
+        hidden_size=kwargs["hidden_size"],
+        num_layers=kwargs["num_layers"],
+        out_size=kwargs["in_channels"],
+        cell_type=kwargs["cell_type"],
+        key=keys[1],
+    )
+
+    sup = RNNBlock(
+        in_channels=kwargs["hidden_size"],
+        hidden_size=kwargs["hidden_size"],
+        num_layers=kwargs["num_layers"] - 1 if kwargs["num_layers"] > 1 else 1,
+        out_size=kwargs["hidden_size"],
+        cell_type=kwargs["cell_type"],
+        key=keys[2],
+    )
+
+    gen = RNNBlock(
+        in_channels=kwargs["in_channels"],
+        hidden_size=kwargs["hidden_size"],
+        num_layers=kwargs["num_layers"],
+        out_size=kwargs["hidden_size"],
+        cell_type=kwargs["cell_type"],
+        key=keys[3],
+    )
+    disc = RNNBlock(
+        in_channels=kwargs["hidden_size"],
+        hidden_size=kwargs["hidden_size"],
+        num_layers=kwargs["num_layers"],
+        out_size=1,
+        cell_type=kwargs["cell_type"],
+        activation=False,
+        key=keys[4],
+    )
+
+    # ---- 0. init setup ----
+
+    it = iter(train)
+
+    opt = adam(lr)
+    gs, es = (gen, sup), (emb, rec)
+
+    mgr = make_manager("terst")
+
+    state = {
+        "models": (emb, rec, sup, gen, disc),
+        "opt": (
+            init(opt, es),  # sE0
+            init(opt, gs),  # sGs
+            init(opt, gs),  # sG
+            init(opt, es),  # sE
+            init(opt, disc),  # sD
+        ),
+        "key": key,
+    }
+
+    (state, start, it, meta) = restore(mgr, state, it)
+
+    emb, rec, sup, gen, disc = state["models"]
+    sE0, sGs, sG, sE, sD = state["opt"]
+    key = state["key"]
+
+    # ---- 1. embedder + recovery ----
+    if not hasattr(meta, "stage") or meta["stage"] == "embedder":
+        es = (emb, rec)
+        meta["stage"] = "embedder"
+        pbar = tqdm(
+            range(start, iterations), total=iterations - start, desc="embedding"
+        )
+        step_fn = make_step(emb_loss_fn, opt)
+        for i in pbar:
+            es, sE0, loss = step_fn(es, sE0, next(it))
+            save(
+                mgr,
+                i + 1,
+                (es[0], es[1], sup, gen, disc),  # ty: ignore[invalid-argument-type]
+                (sE0, sGs, sG, sE, sD),
+                key,
+                it,
+                **meta,
+            )
+            if (i + 1) % print_every == 0:
+                pbar.set_postfix(e_loss=float(loss))
+        emb, rec = es
+        meta["stage"] = "supervisor"
+
+    # ---- 2. supervisor only ----
+    if meta["stage"] == "supervisor":
+        gs = (gen, sup)
+        step_fn = make_step(sup_loss_fn, opt)
+        pbar = tqdm(range(iterations), total=iterations, desc="supervisor")
+        for i in pbar:
+            sup, sGs, loss = step_fn(sup, sGs, emb, next(it))
+            save(
+                mgr,
+                i + 1,
+                (emb, rec, gs[1], gs[0], disc),  # ty: ignore[invalid-argument-type]
+                (sE0, sGs, sG, sE, sD),
+                key,
+                it,
+                **meta,
+            )
+            if (i + 1) % print_every == 0:
+                pbar.set_postfix(s_loss=float(jnp.sqrt(loss)))
+        meta["stage"] = "joint"
+        gen, sup = gs
+
+    # ---- 3. joint ----
+    if meta["stage"] == "joint":
+        g_step = make_step(g_loss_fn, opt)
+        e_step = make_step(e_loss_fn, opt)
+        d_step = make_step(d_loss_fn, opt)
+        d_eval = eqx.filter_jit(d_loss_fn)
+
+        gs, es = (gen, sup), (emb, rec)
+
+        d_l = jnp.nan
+        pbar = tqdm(range(iterations), total=iterations, desc="joint")
+        for i in pbar:
+            for _ in range(2):
+                x = next(it)
+                key, k = jax.random.split(key)
+                z = jax.random.uniform(k, x.shape)
+                gs, sG, g_l = g_step(gs, sG, (emb, rec, disc), x, z)
+                gen, sup = gs
+                es, sE, e_l = e_step(es, sE, sup, x)
+                emb, rec = es
+
+            x = next(it)
+            key, k = jax.random.split(key)
+            z = jax.random.uniform(k, x.shape)
+            if d_eval(disc, (emb, gen, sup), x, z) > 0.15:
+                disc, sD, d_l = d_step(disc, sD, (emb, gen, sup), x, z)
+            save(
+                mgr,
+                i + 1,
+                (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
+                (sE0, sGs, sG, sE, sD),
+                key,
+                it,
+                **meta,
+            )
+
+            if (i + 1) % print_every == 0:
+                pbar.set_postfix(g=float(g_l), e=float(e_l), d=float(d_l))
+
+    save(
+        mgr,
+        i + 1,
+        (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
+        (sE0, sGs, sG, sE, sD),
+        key,
+        it,
+        done=True,
+        **meta,
+    )
+
+    timegan = TimeGAN(rec, gen)
+
+    return timegan
