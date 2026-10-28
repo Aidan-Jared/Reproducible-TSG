@@ -1,6 +1,24 @@
+import re
+
 import jax
-from equinox import Module, filter_vmap
+import jax.sharding as js
+from equinox import Module, filter_shard, filter_vmap
 from jaxtyping import Array, PRNGKeyArray
+
+
+class Sharding:
+    def __init__(self, axis: str = "batch"):
+        n = len(jax.devices())
+        self.mesh = jax.make_mesh((n,), (axis,), axis_types=(js.AxisType.Auto,))
+        self.data = js.NamedSharding(self.mesh, js.PartitionSpec(axis))
+        self.rep = js.NamedSharding(self.mesh, js.PartitionSpec())
+        self.n = n
+
+    def replicate(self, tree):
+        return filter_shard(tree, self.rep)
+
+    def batch(self, tree):
+        return filter_shard(tree, self.data)
 
 
 @jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None, None))

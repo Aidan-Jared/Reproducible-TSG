@@ -1,4 +1,3 @@
-from xml.sax.handler import property_encoding
 import gzip
 import io
 import os
@@ -14,6 +13,8 @@ import requests
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.io import arff
 from tqdm import tqdm
+
+from .utils import Sharding
 
 
 def _read_dodgers(path: str) -> np.ndarray:
@@ -203,6 +204,7 @@ def dataloader(
     batch_size: int = 16,
     seed: int | None = 0,
 ):
+    shard = Sharding()
     ds = grain.MapDataset.source(source)
     if seed is not None:
         ds = ds.shuffle(seed=seed)
@@ -212,15 +214,8 @@ def dataloader(
         .to_iter_dataset()
     )
 
-    devices = jax.devices()
-    if len(devices) > 1:
-        mesh = jax.sharding.Mesh(np.array(devices), axis_names=("data",))
-        d = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-    else:
-        d = devices[0]
-
     return grain.experimental.device_put(
-        ds=ds, device=d, cpu_buffer_size=4, device_buffer_size=2
+        ds=ds, device=shard.data, cpu_buffer_size=4, device_buffer_size=2
     )
 
 

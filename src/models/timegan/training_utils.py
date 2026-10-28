@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 
 import equinox as eqx
@@ -9,7 +10,7 @@ from optax import adam, sigmoid_binary_cross_entropy
 from tqdm import tqdm
 
 from src.models.utils import make_manager, restore, save
-from src.utils import Dataset, dataloader
+from src.utils import Dataset, Sharding, dataloader
 
 sys.path.insert(0, os.getcwd())
 
@@ -126,14 +127,16 @@ def d_loss_fn(disc, rest, x, z, gamma=1):
     )
 
 
-def make_step(loss_fn, optim):
+def make_step(loss_fn, optim, shard):
     @eqx.filter_jit
     def step(trainable, opt_state, *args):
         loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable, *args)
         updates, opt_state = optim.update(
             grads, opt_state, eqx.filter(trainable, eqx.is_inexact_array)
         )
-        return eqx.apply_updates(trainable, updates), opt_state, loss
+        trainable = eqx.apply_updates(trainable, updates)
+        trainable, opt_state = shard.replicate((trainable, opt_state))
+        return trainable, opt_state, loss
 
     return step
 
@@ -154,7 +157,7 @@ def train_TimeGAN(
     **kwargs,
 ):
     keys = jax.random.split(key, 5)
-    train = dataloader(train_ds, batch_size=kwargs["batch_size"])
+    train = dataloader(train_ds, batch_size=kwargs["batch_size"], seed=seed)
     # test = dataloader(test_ds, **kwargs)
     in_channels = train_ds._data.shape[-1]
     emb = RNNBlock(
@@ -225,9 +228,14 @@ def train_TimeGAN(
 
     (state, start, it, meta) = restore(mgr, state, it)
 
-    emb, rec, sup, gen, disc = state["models"]
-    sE0, sGs, sG, sE, sD = state["opt"]
-    key = state["key"]
+    shard = Sharding()
+
+    models = shard.replicate(state["models"])
+    opt_state = shard.replicate(state["opt"])
+    key = shard.replicate(state["key"])
+
+    emb, rec, sup, gen, disc = models
+    sE0, sGs, sG, sE, sD = opt_state
 
     # ---- 1. embedder + recovery ----
     if not ("stage" in meta) or meta["stage"] == "embedder":
@@ -236,7 +244,7 @@ def train_TimeGAN(
         pbar = tqdm(
             range(start, iterations), total=iterations - start, desc="embedding"
         )
-        step_fn = make_step(emb_loss_fn, opt)
+        step_fn = make_step(emb_loss_fn, opt, shard)
         for i in pbar:
             es, sE0, loss = step_fn(es, sE0, next(it))
             save(
@@ -257,7 +265,7 @@ def train_TimeGAN(
     # ---- 2. supervisor only ----
     if meta["stage"] == "supervisor":
         gs = (gen, sup)
-        step_fn = make_step(sup_loss_fn, opt)
+        step_fn = make_step(sup_loss_fn, opt, shard)
         pbar = tqdm(
             range(start, iterations), total=iterations - start, desc="supervisor"
         )
@@ -280,9 +288,9 @@ def train_TimeGAN(
 
     # ---- 3. joint ----
     if meta["stage"] == "joint" and start < iterations:
-        g_step = make_step(g_loss_fn, opt)
-        e_step = make_step(e_loss_fn, opt)
-        d_step = make_step(d_loss_fn, opt)
+        g_step = make_step(g_loss_fn, opt, shard)
+        e_step = make_step(e_loss_fn, opt, shard)
+        d_step = make_step(d_loss_fn, opt, shard)
         d_eval = eqx.filter_jit(d_loss_fn)
 
         gs, es = (gen, sup), (emb, rec)

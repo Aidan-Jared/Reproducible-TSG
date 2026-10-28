@@ -33,14 +33,14 @@ def main(cfg: DictConfig):
         subkey1, subkey2 = jax.random.split(key)
         train_fn = get_method(model_cfg.pop("_target_"))
 
-        name = get_method(model_cfg.pop("name"))
+        name = model_cfg.pop("name")
 
         print(f"training {name}")
 
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
         syn_data = generate(model, train_ds._data, key=subkey2)
-        lo, hi = train_ds.minmax
-        syn_data = syn_data * (hi - lo) + lo
+        # lo, hi = train_ds.minmax
+        # syn_data = syn_data * (hi - lo) + lo
         out_dir = os.path.join(cfg.dataset.root, "syn", cfg.dataset.name)
         os.makedirs(out_dir, exist_ok=True)
         jnp.save(
@@ -54,7 +54,10 @@ def main(cfg: DictConfig):
         )
         X = jnp.load(data_dir)
         syn_dir = os.path.join(
-            cfg.dataset.root, "syn", cfg.dataset.name, f"{cfg.model.name}_{cfg.seed}.npy"
+            cfg.dataset.root,
+            "syn",
+            cfg.dataset.name,
+            f"{cfg.model.name}_{cfg.seed}.npy",
         )
         X_syn = jnp.load(syn_dir)
         results = evaluate(
