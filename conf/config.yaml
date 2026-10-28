@@ -1,10 +1,10 @@
 defaults:
   - dataset: stock_short
   - model: timegan
+  - mode: evaluate #train
   - _self_
 
 seed: 0
-mode: train
 
 checkpoint:
   dir: checkpoints/${dataset.name}/${hydra:runtime.choices.model}_seed${seed}

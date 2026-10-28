@@ -47,6 +47,6 @@ class RNNEval(eqx.Module):
             state = jax.tree.map(lambda n, o: jnp.where(keep, n, o), new, state)
             return state, None
 
-        last, _ = jax.lax.scan(step, self._init_state, (x, jnp.arange(T)))
+        last, _ = jax.lax.scan(step, self._init_state(), (x, jnp.arange(T)))
         logits = self.out(self._hidden(last))
         return logits, jax.nn.sigmoid(logits)

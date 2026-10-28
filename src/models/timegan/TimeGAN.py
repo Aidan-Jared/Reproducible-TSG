@@ -42,14 +42,12 @@ class RNNBlock(eqx.Module):
 
     def _init_state(self):
         h = jnp.zeros(self.hidden_size, dtype=jnp.float32)
-        return (h, h) if self.cell_type == "lstm" else h
+        return tuple((h, h) if self.cell_type == "lstm" else h for _ in self.cells)
 
     def _hidden(self, state):
         return state[0] if self.cell_type == "lstm" else state
 
     def __call__(self, x: Array):
-        T = x.shape[0]
-
         def step(states, xt):
             new_states = []
             for cell, state in zip(self.cells, states):
@@ -58,7 +56,7 @@ class RNNBlock(eqx.Module):
                 xt = self._hidden(xt)
             return tuple(new_states), xt
 
-        _, xt = jax.lax.scan(step, self._init_state, x)
+        _, xt = jax.lax.scan(step, self._init_state(), x)
         out = jax.vmap(self.out)(xt)
         if self.activation:
             return jax.nn.sigmoid(out)
@@ -73,6 +71,6 @@ class TimeGAN(eqx.Module):
         self.recovery = recovery
         self.generator = generator
 
-    def __call__(self, x: Array, *, key: PRNGKeyArray) -> Array:
+    def __call__(self, x: Array) -> Array:
         e_hat = self.generator(x)
         return self.recovery(e_hat)

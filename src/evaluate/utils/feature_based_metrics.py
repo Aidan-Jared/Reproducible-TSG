@@ -2,19 +2,19 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
-from .utils import _center, _skew, _kur
+from .utils import _center, _kur, _skew
 
 
-def _bit_length(x: float):
+def _bit_length(x: int):
     x = jnp.asarray(x)
-    nbits = jnp.iinfo(x.dtype).bits
+    nbits = jnp.iinfo(jnp.dtype(x)).bits
     return nbits - jax.lax.clz(jnp.abs(x))
 
 
 def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
     def _auto(x: Array):
         x = x - x.mean(axis=1, keepdims=True)
-        n_fft = 1 << _bit_length(2.0 * x.shape[1] - 1)
+        n_fft = 1 << _bit_length(2 * x.shape[1] - 1)
         F = jnp.fft.rfft(x, n=n_fft, axis=1)
         acov = jnp.fft.irfft(F * jnp.conj(F), n=n_fft, axis=1)[:, : max_lag + 1, :]
         return (acov / acov[:, :1, :] + 1e-9).mean(0)
@@ -22,7 +22,7 @@ def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
     real_ac = _auto(X)
     syn_ac = _auto(X_syn)
 
-    return jnp.mean((real_ac - syn_ac) ** 2)
+    return jnp.mean((real_ac - syn_ac) ** 2).item()
 
 
 def _histoLoss(
@@ -42,7 +42,7 @@ def _histoLoss(
         count = count / delta / (x.shape[0] * x.shape[1])
         return count, bins
 
-    _hist_jit = jax.jit(_hist)
+    _hist_jit = jax.jit(_hist, static_argnames="n_bins")
     densities = []
     locs = []
     deltas = []
@@ -68,7 +68,7 @@ def _histoLoss(
             x_ji = X[:, j, i].reshape(-1, 1)
             den, _ = _hist_jit(x_ji, n_bins=len(densities[i][j]))
             loss.append(jnp.abs(den - densities[i][j]).mean(0))
-    return jnp.stack(loss)
+    return jnp.stack(loss).mean()
 
 
 def mdd(X: Array, X_syn: Array, n_bins: int = 50) -> Array:
@@ -83,13 +83,10 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
         acf = []
 
         for i in range(max_lag):
-            y = jax.lax.cond(
-                i > 0,
-                lambda x, i: x[:, i:] * x[:, :-i],
-                lambda x, i: jnp.pow(x, 2),
-                x,
-                i,
-            )
+            if i > 0:
+                y = x[:, i:] * x[:, :-i]
+            else:
+                y = jnp.pow(x, 2)
 
             acf.append(jnp.mean(y, (0, 1)) / std)
         return jnp.stack(acf)
@@ -97,7 +94,7 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
     acf_real = _acf(X, max_lag)
     acf_syn = _acf(X_syn, max_lag)
 
-    return acf_syn - acf_real
+    return jnp.mean(acf_syn - acf_real).item()
 
 
 def sd(X, X_syn) -> float:

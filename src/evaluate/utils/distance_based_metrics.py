@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
-from .utils import _skew, _kur
+from .utils import _kur, _skew
 
 
 def ed(X: Array, X_syn: Array) -> Array:
@@ -22,28 +22,30 @@ def ed(X: Array, X_syn: Array) -> Array:
 
     distance_eu = jnp.array(distance_eu)
 
-    return distance_eu.mean()
+    return distance_eu.mean().item()
 
 
 def _ts_features(x: Array):
-    (skew, kurt) = _skew(x), _kur(x)
+    # (skew, kurt) = _skew(x), _kur(x)
 
     return jnp.concatenate(
         [
+            jnp.median(x, 1),
             jnp.mean(x, 1),
             jnp.std(x, 1),
+            jnp.var(x, 1),
+            jnp.sqrt(jnp.mean(x**2, 1)),
             jnp.min(x, 1),
             jnp.max(x, 1),
-            jnp.median(x, 1),
-            skew,
-            kurt,
         ]
     )
 
 
 def acs(X: Array, X_syn: Array):
     F = jax.vmap(_ts_features, in_axes=(0))(jnp.stack((X, X_syn), axis=0))
-    return jnp.mean(F[0] @ F[1].T / jnp.linalg.norm(F[0]) * jnp.linalg.norm(F[1]))
+    return jnp.mean(
+        F[0] @ F[1].T / (jnp.linalg.norm(F[0]) * jnp.linalg.norm(F[1]))
+    ).item()
 
 
 def dtw(X, X_syn):
@@ -74,4 +76,4 @@ def dtw(X, X_syn):
         return jnp.sqrt(last[-1])
 
     distance_dtw = jax.vmap(_dtw, in_axes=(0, 0))(X, X_syn)
-    return distance_dtw.mean()
+    return distance_dtw.mean().item()

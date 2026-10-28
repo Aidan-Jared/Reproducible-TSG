@@ -1,3 +1,4 @@
+from xml.sax.handler import property_encoding
 import gzip
 import io
 import os
@@ -10,45 +11,9 @@ import numpy as np
 import polars as pl
 import polars.selectors as cs
 import requests
-from fontTools.misc.plistlib import Data
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.io import arff
 from tqdm import tqdm
-
-datasets = {
-    "dodgers_loop": {
-        "path": "https://archive.ics.uci.edu/static/public/157/dodgers+loop+sensor.zip",
-        "seq_length": 16,
-    },
-    "stock_short": {
-        "path": "https://github.com/jsyoon0823/TimeGAN/raw/refs/heads/master/data/stock_data.csv",
-        "seq_length": 24,
-    },
-    "stock_long": {
-        "path": "https://github.com/jsyoon0823/TimeGAN/raw/refs/heads/master/data/stock_data.csv",
-        "seq_length": 128,
-    },
-    "exchange": {
-        "path": "https://github.com/laiguokun/multivariate-time-series-data/raw/refs/heads/master/exchange_rate/exchange_rate.txt.gz",
-        "seq_length": 128,
-    },
-    "energy_short": {
-        "path": "https://archive.ics.uci.edu/static/public/374/appliances+energy+prediction.zip",
-        "seq_length": 24,
-    },
-    "energy_long": {
-        "path": "https://archive.ics.uci.edu/static/public/374/appliances+energy+prediction.zip",
-        "seq_length": 25,
-    },
-    "eeg": {
-        "path": "https://archive.ics.uci.edu/static/public/264/eeg+eye+state.zip",
-        "seq_length": 128,
-    },
-    "hapt": {
-        "path": "https://archive.ics.uci.edu/static/public/341/smartphone+based+recognition+of+human+activities+and+postural+transitions.zip",
-        "seq_length": 128,
-    },
-}
 
 
 def _read_dodgers(path: str) -> np.ndarray:
@@ -122,6 +87,8 @@ class Dataset(grain.sources.RandomAccessDataSource):
         data: jnp.ndarray | None = None,
         name: str | None = None,
         root: str = "./data",
+        url: str | None = None,
+        seq_length: int | None = None,
         train: bool = True,
         train_frac: float = 0.7,
     ):
@@ -130,6 +97,8 @@ class Dataset(grain.sources.RandomAccessDataSource):
         if name is not None and data is not None:
             raise ValueError("must only provide dataset name or data array")
 
+        self.url = url
+        self.seq_length = seq_length
         if name is not None:
             self.name, self.root, self.train, self.train_frac = (
                 name,
@@ -143,6 +112,9 @@ class Dataset(grain.sources.RandomAccessDataSource):
             if not self._processed_exists():
                 self.preprocess()
             self._data = jnp.load(self.train_path if train else self.valid_path)
+            self.lo, self.hi = jnp.load(
+                os.path.join(self.out_dir, f"{self.name}_minmax.npy")
+            )
         if data is not None:
             self._data = data
 
@@ -151,14 +123,6 @@ class Dataset(grain.sources.RandomAccessDataSource):
 
     def __len__(self) -> int:
         return len(self._data)
-
-    @property
-    def url(self) -> str:
-        return datasets[self.name]["path"]
-
-    @property
-    def seq_length(self) -> int:
-        return datasets[self.name]["seq_length"]
 
     @property
     def raw_path(self) -> str:
@@ -179,6 +143,10 @@ class Dataset(grain.sources.RandomAccessDataSource):
     @property
     def stats_path(self) -> str:
         return os.path.join(self.out_dir, f"{self.name}_minmax.npy")
+
+    @property
+    def minmax(self) -> tuple[int | float, int | float]:
+        return self.lo, self.hi
 
     def _processed_exists(self) -> bool:
         return os.path.isfile(self.train_path) and os.path.isfile(self.valid_path)
@@ -209,6 +177,7 @@ class Dataset(grain.sources.RandomAccessDataSource):
         train, valid = series[:split], series[split:]
 
         lo, hi = train.min(0), train.max(0)
+        self.lo, self.hi = lo, hi
         norm = lambda x: (x - lo) / (hi - lo + 1e-7)
 
         def windows(x):

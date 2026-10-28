@@ -9,13 +9,13 @@ from .discriminative_predictive import RNNEval, train_discriminator, train_predi
 from .ts2vec import build_TS2Vec, encode_TS2Vec, train_TS2Vec
 
 
-@partial(jax.jit, static_argnames="k")
+# @partial(jax.jit, static_argnames="k")
 def _knn(q: Array, x: Array, k: int) -> tuple[Array, Array]:
     q2 = jnp.sum(q**2, axis=1, keepdims=True)
-    x2 = jnp.sum(x**2, axis=1, keepdims=True)
+    x2 = jnp.sum(x**2, axis=1)[None, :]
     d = jnp.maximum(q2 + x2 - 2.0 * (q @ x.T), 0.0)
     ned_d, idx = jax.lax.top_k(-d, k)
-    return ned_d, idx
+    return jnp.sqrt(-ned_d), idx
 
 
 def alpha_p(
@@ -40,9 +40,9 @@ def alpha_p(
     synth_to_center = jnp.linalg.norm(X_syn - emb_center, axis=1)
 
     real_to_real, _ = _knn(X, X, k=2)
-    real_to_syn, real_to_syn_args = _knn(X, X_syn, k=2)
+    real_to_syn, real_to_syn_args = _knn(X, X_syn, k=1)
 
-    real_to_real = real_to_real[:, 1].squeeze()
+    real_to_real = real_to_real[:, 1]  # .squeeze()
     real_to_syn = real_to_syn.squeeze()
     real_to_syn_args = real_to_syn_args.squeeze()
 
@@ -91,7 +91,11 @@ def fid(X: Array, X_syn: Array) -> Array:
 
     ssdif = jnp.sum((mu1 - mu2) ** 2)
 
-    covmean = jax.scipy.linalg.sqrtm(sigma1 @ sigma2)
+    device = jax.devices("cpu")[0]
+
+    covmean = jax.scipy.linalg.sqrtm(jax.device_put(sigma1 @ sigma2, device))
+
+    covmean = jax.device_put(covmean, jax.devices()[0])
 
     if jnp.iscomplexobj(covmean):
         covmean = jnp.real(covmean)
@@ -113,6 +117,7 @@ def _rnn_eval(
     seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
     scores = []
     for seed in seeds:
+        seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
         model = RNNEval(
             in_channels=X.shape[2],
@@ -203,6 +208,7 @@ def ts2vec_metrics(
         authenticities = []
 
     for seed in seeds:
+        seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
         model, optim, opt_state = build_TS2Vec(
             input_dims=X.shape[-1],

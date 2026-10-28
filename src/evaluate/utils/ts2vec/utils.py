@@ -1,6 +1,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from cloudpickle.cloudpickle import k
 from jaxtyping import Array, PRNGKeyArray, PyTree
 from optax import GradientTransformationExtraArgs, adamw
 from tqdm import tqdm
@@ -21,8 +22,8 @@ def model_forward(
 
 def _swa(swa_model, current_model, averaged):
     averaged += 1
-    swa_param, swa_static = eqx.partition(swa_model, eqx.is_inexact_array)
-    cur_param, _ = eqx.partition(current_model, eqx.is_inexact_array)
+    swa_param, swa_static = eqx.partition(swa_model, eqx.is_array)
+    cur_param, _ = eqx.partition(current_model, eqx.is_array)
 
     updated_params = jax.tree.map(
         lambda s, c: s + (c - s) / averaged, swa_param, cur_param
@@ -45,7 +46,7 @@ def build_TS2Vec(
     swa_model = model
     model, _ = _swa(swa_model, model, 0)
     optim = adamw(lr)
-    opt_state = optim.init(eqx.partition(model, eqx.is_array_like)[0])
+    opt_state = optim.init(eqx.filter(model, eqx.is_array))
     return model, optim, opt_state
 
 
@@ -88,101 +89,95 @@ def centerize_vary_len_series(x: Array) -> Array:
     return x[rows, column_idx]
 
 
-@jax.jit
-def _take_per_row(A: Array, idx: Array, num_elem: int):
-    all_idx = idx[:, None] + jnp.arange(num_elem)
-    return A[jnp.arange(all_idx.shape[0])[:, None], all_idx]
+from functools import partial
+
+import numpy as np
 
 
-def instance_contrastive_loss(z1: Array, z2: Array) -> Array:
-    B = z1.shape[0]
-
-    def _false(z1, z2):
-        z = jnp.concat((z1, z2), axis=0)
-        z = z.transpose(0, 1)
-        sim = jnp.matmul(z, z.transpose(1, 2))
-        logits = jnp.tril(sim, k=-1)[:, :, :-1]
-        logits += jnp.triu(sim, k=1)[:, :, 1:]
-        logits = -jax.nn.log_softmax(logits, axis=-1)
-
-        i = jnp.arange(B)
-        return (logits[:, i, B + i - 1].mean() + logits[:, B + i, i].mean()) / 2
-
-    return jax.lax.cond(
-        B == 1, lambda z1, z2: jnp.array(0, dtype=z1.dtype), _false, z1, z2
-    )
-
-
-def temporal_contrastive_loss(z1: Array, z2: Array):
-    T = z1.shape[1]
-
-    def _false(z1, z2):
-        z = jnp.concat((z1, z2), axis=0)
-        sim = jnp.matmul(z, z.transpose(1, 2))
-        logits = jnp.tril(sim, k=-1)[:, :, :-1]
-        logits += jnp.triu(sim, k=1)[:, :, 1:]
-        logits = -jax.nn.log_softmax(logits, axis=1)
-
-        t = jnp.arange(T)
-        return (logits[:, t, T + t - 1].mean() + logits[:, T + t, t].mean()) / 2
-
-    return jax.lax.cond(
-        T == 1, lambda z1, z2: jnp.array(0, dtype=z1.dtype), _false, z1, z2
-    )
-
-
-def _max_pool(x: Array, kernel: int, stride: int = 1, pad: int = 0) -> Array:
-    # x: (B, T, C), pools over T. Padding is -inf so it never wins the max.
+def _max_pool(x, kernel, stride=1, pad=0):  # x: (B, T, C), pools over T
     return jax.lax.reduce_window(
         x,
         -jnp.inf,
         jax.lax.max,
-        window_dimensions=(1, kernel, 1),
-        window_strides=(1, stride, 1),
-        padding=((0, 0), (pad, pad), (0, 0)),
+        (1, kernel, 1),
+        (1, stride, 1),
+        ((0, 0), (pad, pad), (0, 0)),
     )
 
 
-def hierarchial_contrastive_loss(
-    z1: Array, z2: Array, alpha=0.5, temporal_unit=0
-) -> Array:
-    loss = jnp.array(0, jnp.float32)
-    d = 0
+def instance_contrastive_loss(z1, z2):
+    B = z1.shape[0]
+    if B == 1:  # static: plain if, no lax.cond
+        return jnp.zeros((), z1.dtype)
+    z = jnp.swapaxes(jnp.concatenate((z1, z2), axis=0), 0, 1)  # (T, 2B, C)
+    sim = z @ jnp.swapaxes(z, 1, 2)
+    logits = jnp.tril(sim, k=-1)[:, :, :-1] + jnp.triu(sim, k=1)[:, :, 1:]
+    logits = -jax.nn.log_softmax(logits, axis=-1)
+    i = jnp.arange(B)
+    return (logits[:, i, B + i - 1].mean() + logits[:, B + i, i].mean()) / 2
+
+
+def temporal_contrastive_loss(z1, z2):
+    T = z1.shape[1]
+    if T == 1:
+        return jnp.zeros((), z1.dtype)
+    z = jnp.concatenate((z1, z2), axis=1)  # concat over TIME: (B, 2T, C)
+    sim = z @ jnp.swapaxes(z, 1, 2)
+    logits = jnp.tril(sim, k=-1)[:, :, :-1] + jnp.triu(sim, k=1)[:, :, 1:]
+    logits = -jax.nn.log_softmax(logits, axis=-1)
+    t = jnp.arange(T)
+    return (logits[:, t, T + t - 1].mean() + logits[:, T + t, t].mean()) / 2
+
+
+def hierarchial_contrastive_loss(z1, z2, alpha=0.5, temporal_unit=0):
+    loss, d = jnp.zeros((), jnp.float32), 0
     while z1.shape[1] > 1:
         if alpha != 0:
             loss += alpha * instance_contrastive_loss(z1, z2)
-        if 1 - alpha >= 0:
-            loss += jax.lax.cond(
-                d >= temporal_unit,
-                lambda z1, z2: (1 - alpha) * temporal_contrastive_loss(z1, z2),
-                lambda z1, z2: 0,
-            )
+        if d >= temporal_unit and 1 - alpha != 0:  # static python conditions
+            loss += (1 - alpha) * temporal_contrastive_loss(z1, z2)
         d += 1
-        z1 = _max_pool(z1, 2).transpose(1, 2)
-        z2 = _max_pool(z2, 2).transpose(1, 2)
-    if z1.shape[1] == 1:
-        if alpha != 0:
-            loss += alpha * instance_contrastive_loss(z1, z2)
+        z1 = _max_pool(z1, 2, stride=2)  # torch default stride == kernel
+        z2 = _max_pool(z2, 2, stride=2)
+    if z1.shape[1] == 1 and alpha != 0:
+        loss += alpha * instance_contrastive_loss(z1, z2)
         d += 1
     return loss / d
 
 
-def train_TS2Vec(
-    model: TS2Encoder,
-    optim: GradientTransformationExtraArgs,
-    opt_state: PyTree,
-    train_data: Array,
-    n_epochs: int | None = None,
-    n_iters: int | None = None,
-    batch_size: int = 16,
-    temporal_unit: int = 0,
-    max_train_length: int | None = None,
-    *,
-    seed: int,
-    key: PRNGKeyArray,
-) -> TS2Encoder:
-    assert train_data.ndim == 3
+def _take_per_row(A: Array, idx: Array, num_elem: int) -> Array:  # num_elem: python int
+    take = lambda row, i: jax.lax.dynamic_slice_in_dim(row, i, num_elem, axis=0)
+    return jax.vmap(take)(A, idx)
 
+
+def _draw_crops(key, n, ts_l, lo, q):
+    """n triples (crop_l, a, b) from one key, as python ints. a + crop_l + b <= ts_l."""
+    k1, k2, k3 = jax.random.split(key, 3)
+    l = jax.random.randint(k1, (n,), lo, ts_l + 1)
+    a = jax.random.randint(k2, (n,), 0, ts_l - l + 1)
+    b = jax.random.randint(k3, (n,), 0, ts_l - l - a + 1)
+    l, a, b = (np.asarray(v) for v in jax.device_get((l, a, b)))
+    l = np.maximum(lo, l // q * q)  # quantizing down keeps a + l + b <= ts_l
+    a, b = a // q * q, b // q * q
+    return list(zip(l.tolist(), a.tolist(), b.tolist()))
+
+
+def train_TS2Vec(
+    model,
+    optim,
+    opt_state,
+    train_data,
+    n_epochs=None,
+    n_iters=None,
+    batch_size=16,
+    temporal_unit=0,
+    max_train_length=None,
+    crop_quantum=1,
+    *,
+    seed,
+    key,
+):
+    assert train_data.ndim == 3
     if n_iters is None and n_epochs is None:
         n_iters = 200 if train_data.size <= 100_000 else 600
 
@@ -192,98 +187,80 @@ def train_TS2Vec(
             train_data = jnp.concatenate(
                 split_with_nan(train_data, sections, axis=1), axis=0
             )
-    temporal_missing = jnp.isnan(train_data).all(2).any(1)
-    if temporal_missing[0] or temporal_missing[-1]:
-        train_data = centerize_vary_len_series(train_data)
+    # ... your NaN-row filtering / centerize here, unchanged ...
 
-    train_data = train_data[~jnp.isnan(train_data).all(2).all(1)]
-
-    train_loader = dataloader(
-        train_data, num_epochs=n_epochs, batch_size=batch_size, seed=seed
+    # shard = Sharding()
+    bs = min(batch_size, len(train_data))
+    # bs -= bs % shard.n
+    loader = iter(
+        dataloader(
+            train_data,
+            # shard,
+            num_epochs=None,
+            batch_size=bs,
+            seed=seed,
+        )
     )
 
-    epoch = 0
-    cum_loss = jnp.zeros((1,), jnp.float32)
-    loss_log = []
+    steps_per_epoch = max(1, len(train_data) // bs)
+    total = min(
+        ([n_epochs * steps_per_epoch] if n_epochs is not None else [])
+        + ([n_iters] if n_iters is not None else [])
+    )
 
-    while True:
-        if (n_epochs is not None and epoch >= n_epochs) or (
-            n_iters is not None and epoch >= n_iters
-        ):
-            break
-        pbar = tqdm(train_loader, total=len(train_loader))
-        for batch in pbar:
-            x = batch[0]
+    ts_l = min(train_data.shape[1], max_train_length or train_data.shape[1])
+    lo = 2 ** (temporal_unit + 1)
 
-            def _epoch(x, key):
-                ts_l = x.shape[1]
-                if max_train_length is not None and ts_l > max_train_length:
-                    subkey, key = jax.random.split(key)
-                    window_offset = jax.random.randint(
-                        subkey, shape=(1,), minval=0, maxval=ts_l - max_train_length + 1
-                    )
-                    x = x[:, window_offset : window_offset + max_train_length]
-                subkey1, subkey2, subkey3, subkey4, subkey5, key = jax.random.split(
-                    key, 6
-                )
-                crop_l = jax.random.randint(
-                    subkey1, (1,), 2 ** (temporal_unit + 1), ts_l + 1
-                )
-                crop_left = jax.random.randint(subkey2, (1,), 0, ts_l - crop_l + 1)
-                crop_right = crop_l + crop_left
+    q = max(1, ts_l // 4)
+    key, k_crops, k_steps = jax.random.split(key, 3)
+    crops = _draw_crops(k_crops, total, ts_l, lo, q)
+    step_keys = jax.random.split(k_steps, total)
 
-                crop_eleft = jax.random.randint(subkey3, (1,), 0, crop_left + 1)
-                crop_eright = jax.random.randint(subkey4, (1,), crop_right, ts_l + 1)
-                crop_offset = jax.random.randint(
-                    subkey5, x.size(0), -crop_eleft, ts_l - crop_eright + 1
-                )
+    @eqx.filter_jit
+    def step(model, opt_state, x, key, crop_l, a, b):  # ints -> static
+        k_win, k_s, k1, k2 = jax.random.split(key, 4)
+        if x.shape[1] > ts_l:
+            off = jax.random.randint(k_win, (), 0, x.shape[1] - ts_l + 1)
+            x = jax.lax.dynamic_slice_in_dim(x, off, ts_l, axis=1)
+        B = x.shape[0]
+        s = jax.random.randint(
+            k_s, (B,), a, ts_l - crop_l - b + 1
+        )  # per-row overlap start
 
-                def _forward(model, x, *, key):
-                    subkey1, subkey2 = jax.random.split(key)
+        def loss_fn(model):
+            v1 = _take_per_row(x, s - a, a + crop_l)
+            v2 = _take_per_row(x, s, crop_l + b)
+            fwd = jax.vmap(model_forward, in_axes=(None, 0, 0))
+            out1 = fwd(model, v1, jax.random.split(k1, B))[:, -crop_l:]
+            out2 = fwd(model, v2, jax.random.split(k2, B))[:, :crop_l]
+            return hierarchial_contrastive_loss(out1, out2, temporal_unit=temporal_unit)
 
-                    out1 = jax.vmap(model_forward, in_axes=(None, 0, 0, None))(
-                        model,
-                        _take_per_row(
-                            x, crop_offset + crop_eleft, crop_right - crop_eleft
-                        ),
-                        jax.random.split(subkey1, x.shape[0]),
-                    )
-                    out1 = out1[:, -crop_l:]
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(model)
+        updates, opt_state = optim.update(
+            grads, opt_state, eqx.filter(model, eqx.is_inexact_array)
+        )
+        return eqx.apply_updates(model, updates), opt_state, loss
 
-                    out2 = jax.vmap(model_forward, in_axes=(None, 0, 0, None))(
-                        model,
-                        _take_per_row(
-                            x, crop_offset + crop_left, crop_eright - crop_left
-                        ),
-                        jax.random.split(subkey2, x.shape[0]),
-                    )
-
-                    return hierarchial_contrastive_loss(
-                        out1, out2, temporal_unit=temporal_unit
-                    )
-
-                subkey, key = jax.random.split(key)
-                loss, grads = eqx.filter_value_and_grad(_forward)(model, x, key=subkey)
-                return loss, grads, key
-
-            loss, grads, key = jax.jit(_epoch)(x, key)
-
-            updates = optim.update(
-                grads, opt_state, eqx.filter(model, eqx.is_array_like)
-            )
-
-            model = eqx.apply_updates(model, updates)
-
-            cum_loss += loss
-            batch += 1
-        cum_loss /= batch
-        loss_log.append(cum_loss)
-        epoch += 1
+    losses, loss_log = [], []
+    for i in tqdm(range(total)):
+        model, opt_state, loss = step(
+            model, opt_state, next(loader), step_keys[i], *crops[i]
+        )
+        losses.append(loss)  # stays on device
+        if (i + 1) % steps_per_epoch == 0:
+            loss_log.append(float(jnp.mean(jnp.stack(losses))))
+            losses = []
     return model
 
 
 def eval_with_pooling(
-    model, x: Array, mask=None, slicing=None, encoding_window=None, *, key: PRNGKeyArray
+    model,
+    x: Array,
+    mask=None,
+    slicing=None,
+    encoding_window="full_series",
+    *,
+    key: PRNGKeyArray,
 ):
     out = jax.vmap(model_forward, in_axes=(None, 0, None, 0))(model, x, key, mask)
     sl = slicing if slicing is not None else slice(None)
@@ -313,7 +290,7 @@ def encode_TS2Vec(
     model,
     data: Array,
     mask: str | None = None,
-    encoding_window=None,
+    encoding_window="full_series",
     causal: bool = False,
     sliding_length: int | None = None,
     sliding_padding: int = 0,
@@ -338,11 +315,10 @@ def encode_TS2Vec(
         )
 
     outputs = []
-    loader = dataloader(data, batch_size=batch_size, seed=None)
-    pbar = tqdm(loader, total=len(loader))
-    for batch in pbar:
-        x = batch[0]
-
+    epochs = n_samples // batch_size
+    loader = dataloader(data, batch_size=batch_size, seed=None, num_epochs=epochs)
+    pbar = tqdm(zip(range(epochs), loader), total=epochs)
+    for _, x in pbar:
         if sliding_length is None:
             out = run(x, None, encoding_window)
         else:

@@ -15,7 +15,7 @@ def evaluate(
     *,
     seed: int = 0,
     runs: int = 5,
-):
+) -> dict:
     if metrics is None:
         metrics = [
             "discriminative_score",
@@ -49,38 +49,37 @@ def evaluate(
         print("=" * 100)
         print("runing model based evaluations")
         print("=" * 100)
-    key, subkey = jax.random.split(key)
-    results.update(
-        rnn_models(
-            X,
-            X_syn,
-            metrics,
-            cell_type="lstm",
-            runs=runs,
-            iterations=2000,
-            batch_size=128,
-            key=subkey,
-        )
-    )
+    subkey1, subkey2 = jax.random.split(key)
+    # results.update(
+    #     rnn_models(
+    #         X,
+    #         X_syn,
+    #         metrics,
+    #         cell_type="lstm",
+    #         runs=runs,
+    #         iterations=2000,
+    #         batch_size=128,
+    #         key=subkey1,
+    #     )
+    # )
 
-    key, subkey = jax.random.split(key)
-    results.update(
-        ts2vec_metrics(
-            X,
-            X_syn,
-            metrics,
-            runs=runs,
-            batch_size=8,
-            lr=0.001,
-            output_dims=100,
-            depth=10,
-            n_epochs=None,
-            n_iters=None,
-            temporal_unit=0,
-            max_train_length=3000,
-            key=subkey,
-        )
-    )
+    # results.update(
+    #     ts2vec_metrics(
+    #         X,
+    #         X_syn,
+    #         metrics,
+    #         runs=runs,
+    #         batch_size=8,
+    #         lr=0.001,
+    #         output_dims=100,
+    #         depth=10,
+    #         n_epochs=None,
+    #         n_iters=None,
+    #         temporal_unit=0,
+    #         max_train_length=3000,
+    #         key=subkey2,
+    #     )
+    # )
 
     # feature-based
     if "MDD" in metrics:
@@ -113,3 +112,4 @@ def evaluate(
     print("=" * 100)
     print("Evaluation finished")
     print("=" * 100)
+    return results

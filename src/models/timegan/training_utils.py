@@ -4,13 +4,12 @@ import sys
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from grain import DatasetIterator
 from jaxtyping import Array, PRNGKeyArray
 from optax import adam, sigmoid_binary_cross_entropy
-
 from tqdm import tqdm
 
-from models import make_manager, restore, save
+from src.models.utils import make_manager, restore, save
+from src.utils import Dataset, dataloader
 
 sys.path.insert(0, os.getcwd())
 
@@ -89,9 +88,9 @@ def emb_loss_fn(es, x):
     return emb_loss1(x, X_tilde)
 
 
-def sup_loss_fn(sup, emb, x):
-    H = jax.vmap(emb)(x)
-    H_hat_s = jax.vmap(sup)(H)
+def sup_loss_fn(gs, x):
+    H = jax.vmap(gs[0])(x)
+    H_hat_s = jax.vmap(gs[1])(H)
     return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
 
 
@@ -144,18 +143,22 @@ def init(optim, tree):
 
 
 def train_TimeGAN(
-    train: DatasetIterator,
-    # test: DatasetIterator,
+    train_ds: Dataset,
+    test_ds: Dataset,
     lr: float,
     iterations: int,
     print_every: int = 100,
     *,
+    seed: int,
     key: PRNGKeyArray,
     **kwargs,
 ):
     keys = jax.random.split(key, 5)
+    train = dataloader(train_ds, batch_size=kwargs["batch_size"])
+    # test = dataloader(test_ds, **kwargs)
+    in_channels = train_ds._data.shape[-1]
     emb = RNNBlock(
-        in_channels=kwargs["in_channels"],
+        in_channels=in_channels,
         hidden_size=kwargs["hidden_size"],
         num_layers=kwargs["num_layers"],
         out_size=kwargs["hidden_size"],
@@ -167,7 +170,7 @@ def train_TimeGAN(
         in_channels=kwargs["hidden_size"],
         hidden_size=kwargs["hidden_size"],
         num_layers=kwargs["num_layers"],
-        out_size=kwargs["in_channels"],
+        out_size=in_channels,
         cell_type=kwargs["cell_type"],
         key=keys[1],
     )
@@ -182,7 +185,7 @@ def train_TimeGAN(
     )
 
     gen = RNNBlock(
-        in_channels=kwargs["in_channels"],
+        in_channels=in_channels,
         hidden_size=kwargs["hidden_size"],
         num_layers=kwargs["num_layers"],
         out_size=kwargs["hidden_size"],
@@ -206,7 +209,7 @@ def train_TimeGAN(
     opt = adam(lr)
     gs, es = (gen, sup), (emb, rec)
 
-    mgr = make_manager("terst")
+    mgr = make_manager(kwargs["dir"], kwargs["every"], kwargs["keep"])
 
     state = {
         "models": (emb, rec, sup, gen, disc),
@@ -227,7 +230,7 @@ def train_TimeGAN(
     key = state["key"]
 
     # ---- 1. embedder + recovery ----
-    if not hasattr(meta, "stage") or meta["stage"] == "embedder":
+    if not ("stage" in meta) or meta["stage"] == "embedder":
         es = (emb, rec)
         meta["stage"] = "embedder"
         pbar = tqdm(
@@ -249,14 +252,17 @@ def train_TimeGAN(
                 pbar.set_postfix(e_loss=float(loss))
         emb, rec = es
         meta["stage"] = "supervisor"
+        start = 0
 
     # ---- 2. supervisor only ----
     if meta["stage"] == "supervisor":
         gs = (gen, sup)
         step_fn = make_step(sup_loss_fn, opt)
-        pbar = tqdm(range(iterations), total=iterations, desc="supervisor")
+        pbar = tqdm(
+            range(start, iterations), total=iterations - start, desc="supervisor"
+        )
         for i in pbar:
-            sup, sGs, loss = step_fn(sup, sGs, emb, next(it))
+            gs, sGs, loss = step_fn(gs, sGs, next(it))
             save(
                 mgr,
                 i + 1,
@@ -269,10 +275,11 @@ def train_TimeGAN(
             if (i + 1) % print_every == 0:
                 pbar.set_postfix(s_loss=float(jnp.sqrt(loss)))
         meta["stage"] = "joint"
+        start = 0
         gen, sup = gs
 
     # ---- 3. joint ----
-    if meta["stage"] == "joint":
+    if meta["stage"] == "joint" and start < iterations:
         g_step = make_step(g_loss_fn, opt)
         e_step = make_step(e_loss_fn, opt)
         d_step = make_step(d_loss_fn, opt)
@@ -281,7 +288,7 @@ def train_TimeGAN(
         gs, es = (gen, sup), (emb, rec)
 
         d_l = jnp.nan
-        pbar = tqdm(range(iterations), total=iterations, desc="joint")
+        pbar = tqdm(range(start, iterations), total=iterations - start, desc="joint")
         for i in pbar:
             for _ in range(2):
                 x = next(it)
@@ -310,14 +317,14 @@ def train_TimeGAN(
             if (i + 1) % print_every == 0:
                 pbar.set_postfix(g=float(g_l), e=float(e_l), d=float(d_l))
 
+    meta["done"] = True
     save(
         mgr,
-        i + 1,
+        iterations,
         (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
         (sE0, sGs, sG, sE, sD),
         key,
         it,
-        done=True,
         **meta,
     )
 

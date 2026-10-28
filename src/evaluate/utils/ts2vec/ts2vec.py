@@ -11,7 +11,7 @@ from tqdm import tqdm
 
 class SamePadConv(eqx.Module):
     conv: eqx.nn.Conv1d
-    remove: int = eqx.static_field()
+    remove: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -85,35 +85,36 @@ class ConvBlock(eqx.Module):
 
 
 class DilatedConvEncoder(eqx.Module):
-    net: eqx.nn.Sequential
+    net: list[ConvBlock]
 
     def __init__(
         self, in_channels: int, channels: list, kernel_size: int, *, key: PRNGKeyArray
     ):
         keys = jax.random.split(key, len(channels))
-        self.net = eqx.nn.Sequential(
-            *[
-                ConvBlock(
-                    channels[idx - 1] if idx > 0 else in_channels,
-                    channels[idx],
-                    kernel_size,
-                    dilation=2**idx,
-                    final=(idx == len(channels) - 1),
-                    key=i,
-                )
-                for idx, i in enumerate(keys)
-            ]
-        )
+        self.net = [
+            ConvBlock(
+                channels[idx - 1] if idx > 0 else in_channels,
+                channels[idx],
+                kernel_size,
+                dilation=2**idx,
+                final=(idx == len(channels) - 1),
+                key=i,
+            )
+            for idx, i in enumerate(keys)
+        ]
 
     def __call__(self, x):
-        return self.net(x)
+        for layer in self.net:
+            x = layer(x)
+        return x
 
 
 class TS2Encoder(eqx.Module):
     input_fc: eqx.nn.Linear
     feature_extractor: DilatedConvEncoder
     dropout: eqx.nn.Dropout
-    mask_mode: str = eqx.static_field()
+    mask_mode: str = eqx.field(static=True)
+    inference: bool = False
 
     def __init__(
         self,
@@ -136,13 +137,14 @@ class TS2Encoder(eqx.Module):
 
         self.dropout = eqx.nn.Dropout(0.1)
         self.mask_mode = mask_mode
+        self.inference = False
 
     def __call__(self, x, mask=None, *, key: PRNGKeyArray):
-        nan_mask = jnp.any(jnp.isnan(x), -1)
-        x = jnp.where(nan_mask == False, x, 0)
-        x = x.at[nan_mask].set(0)
+        nan_mask = jnp.any(jnp.isnan(x), -1, keepdims=True)
+        x = jnp.where(nan_mask, 0.0 , x)
+        # x = x.at[nan_mask].set(0)
 
-        x = self.input_fc(x)
+        x = jax.vmap(self.input_fc)(x)
 
         subkey1, subkey2 = jax.random.split(key)
 
@@ -159,9 +161,9 @@ class TS2Encoder(eqx.Module):
 
         x = jnp.where((mask & nan_mask) == False, x, 0)
 
-        x = x.transpose(1, 2)
-        x = self.feature_extractor(x)
+        # x = x.transpose(1, 2)
+        x = self.feature_extractor(x.T)
         x = self.dropout(x, key=subkey2)
 
-        x = x.transpose(1, 2)
-        return x
+        # x = x.transpose(1, 2)
+        return x.T

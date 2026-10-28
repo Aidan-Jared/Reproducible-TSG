@@ -22,7 +22,7 @@ def main(cfg: DictConfig):
     assert isinstance(data, dict)
     assert isinstance(model_cfg, dict)
 
-    if cfg.mode == "train":
+    if cfg.mode.name == "train":
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
         model_cfg.update(checkpoint_cfg)
         train_ds = Dataset(**data, train=True)
@@ -33,28 +33,32 @@ def main(cfg: DictConfig):
         subkey1, subkey2 = jax.random.split(key)
         train_fn = get_method(model_cfg.pop("_target_"))
 
+        name = get_method(model_cfg.pop("name"))
+
+        print(f"training {name}")
+
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
-        syn_data = generate(model, train._data, key=subkey2)
+        syn_data = generate(model, train_ds._data, key=subkey2)
         lo, hi = train_ds.minmax
         syn_data = syn_data * (hi - lo) + lo
         out_dir = os.path.join(cfg.dataset.root, "syn", cfg.dataset.name)
         os.makedirs(out_dir, exist_ok=True)
         jnp.save(
-            os.path.join(out_dir, f"/{cfg.seed}.npy"),
+            os.path.join(out_dir, f"{name}_{cfg.seed}.npy"),
             jnp.asarray(syn_data),
         )
 
-    if cfg.mode == "evaluate":
+    if cfg.mode.name == "evaluate":
         data_dir = os.path.join(
             cfg.dataset.root, "ori", cfg.dataset.name, f"{cfg.dataset.name}_train.npy"
         )
         X = jnp.load(data_dir)
         syn_dir = os.path.join(
-            cfg.dataset.root, "syn", cfg.dataset.name, f"/{cfg.seed}.npy"
+            cfg.dataset.root, "syn", cfg.dataset.name, f"{cfg.model.name}_{cfg.seed}.npy"
         )
         X_syn = jnp.load(syn_dir)
         results = evaluate(
-            X, X_syn, cfg.evaluate.metrics, seed=cfg.seed, runs=cfg.evaluate.runs
+            X, X_syn, cfg.mode.metrics, seed=cfg.seed, runs=cfg.mode.runs
         )
 
 
