@@ -3,6 +3,6 @@ import sys
 
 sys.path.insert(0, os.getcwd())
 
-from .utils import dataloader, load
+from .data import Dataset, dataloader
 
-__all__ = ["dataloader", "load"]
+__all__ = ["Dataset", "dataloader"]

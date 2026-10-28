@@ -1,11 +1,13 @@
-from numpy import asmatrix
 from operator import ne
+
+import equinox as eqx
 import jax
 import jax.numpy as jnp
-from optax import adamw, GradientTransformationExtraArgs
-import equinox as eqx
-from jaxtyping import PRNGKeyArray, Array, PyTree
+from jaxtyping import Array, PRNGKeyArray, PyTree
+from numpy import asmatrix
+from optax import GradientTransformationExtraArgs, adamw
 from tqdm import tqdm
+
 
 class SamePadConv(eqx.Module):
     conv: eqx.nn.Conv1d
@@ -151,7 +153,7 @@ class TS2Encoder(eqx.Module):
                 mask = "all_true"
 
         if mask == "binomial":
-            mask = jax.random.bernoulli(subkey1, p=0.5, shape=(x.shape[0], x.shape[1])).as(jnp.bool_)
+            mask = jax.random.bernoulli(subkey1, p=0.5, shape=(x.shape[0], x.shape[1]))
         elif mask == "all_true":
             mask = jnp.zeros_like(x, dtype=jnp.bool_)
 
@@ -163,4 +165,3 @@ class TS2Encoder(eqx.Module):
 
         x = x.transpose(1, 2)
         return x
-

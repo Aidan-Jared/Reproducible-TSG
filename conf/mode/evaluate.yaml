@@ -1,0 +1,2 @@
+metrics: [discriminative_score, predictive_score, FID, MDD, ACD, SD, KD, ED, DTW, t-SNE, Distribution, alpha_p, autocorrelation, acs]
+runs: 5

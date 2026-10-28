@@ -1,0 +1,12 @@
+defaults:
+  - dataset: stock_short
+  - model: timegan
+  - _self_
+
+seed: 0
+mode: train
+
+checkpoint:
+  dir: checkpoints/${dataset.name}/${hydra:runtime.choices.model}_seed${seed}
+  every: 1000
+  keep: 3

@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Aidan-Jared", email = "AidanJared42@gmail.com" }
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.13"
 dependencies = [
     "equinox>=0.13.8",
     "grain>=0.2.18",
@@ -16,7 +16,9 @@ dependencies = [
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.8",
     "pbar>=1.0",
+    "polars>=2.0.0",
     "pyprojroot>=0.3.0",
+    "requests>=2.34.2",
     "scikit-learn>=1.9.1",
     "tqdm>=4.70.1",
 ]

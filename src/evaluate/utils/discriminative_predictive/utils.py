@@ -1,16 +1,16 @@
 from typing import Callable
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from grain import IterDataset
 from jaxtyping import Array, PRNGKeyArray, PyTree
 from optax import GradientTransformationExtraArgs, adam, sigmoid_binary_cross_entropy
-
-from grain import IterDataset
-
-from .rnn_evaluator import RNNEval
-from src.utils.dataloader import dataloader
 from tqdm import tqdm
 
+from src.utils import dataloader
+
+from .rnn_evaluator import RNNEval
 
 # def extract_time(data: Array):
 #     time = jax.vmap(lambda x: len(x[:, 0]), in_axes=(0))(data)

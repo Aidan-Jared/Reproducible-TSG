@@ -1,25 +1,61 @@
-import jax
-import jax.numpy as jnp
+import logging
+import os
+
+logging.getLogger("orbax").setLevel(logging.WARNING)
+logging.getLogger("jax").setLevel(logging.WARNING)
+logging.getLogger("absl").setLevel(logging.WARNING)
+
+
+import hydra
+from hydra.utils import get_method
+from omegaconf import DictConfig, OmegaConf
+
 from src.evaluate.evaluate import *
-import argparse
-
-parser = argparse.ArgumentParser()
-parser.add_argument(
-    "--mode", type=str, default="evaluate", choices=["evaluate", "train"]
-)
-parser.add_argument("--dataset", type=int, default=1, choices=list(range(1, 9)))
-
-parser.add_argument("--model", type=str, default="TimeGAN")
-
-parser.add_argument("--seed", type=int, default=0)
-
-args = parser.parse_args()
+from src.utils import Dataset, generate
 
 
-def main():
-    if args.mode == "train":
-        print("not implimented yet")
-        return
+@hydra.main(version_base=None, config_path="conf", config_name="config")
+def main(cfg: DictConfig):
+    print(OmegaConf.to_yaml(cfg, resolve=True))
+    data = OmegaConf.to_container(cfg.dataset, resolve=True)
+    model_cfg = OmegaConf.to_container(cfg.model, resolve=True)
+    assert isinstance(data, dict)
+    assert isinstance(model_cfg, dict)
+
+    if cfg.mode == "train":
+        checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
+        model_cfg.update(checkpoint_cfg)
+        train_ds = Dataset(**data, train=True)
+
+        valid_ds = Dataset(**data, train=False)
+
+        key = jax.random.PRNGKey(cfg.seed)
+        subkey1, subkey2 = jax.random.split(key)
+        train_fn = get_method(model_cfg.pop("_target_"))
+
+        model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
+        syn_data = generate(model, train._data, key=subkey2)
+        lo, hi = train_ds.minmax
+        syn_data = syn_data * (hi - lo) + lo
+        out_dir = os.path.join(cfg.dataset.root, "syn", cfg.dataset.name)
+        os.makedirs(out_dir, exist_ok=True)
+        jnp.save(
+            os.path.join(out_dir, f"/{cfg.seed}.npy"),
+            jnp.asarray(syn_data),
+        )
+
+    if cfg.mode == "evaluate":
+        data_dir = os.path.join(
+            cfg.dataset.root, "ori", cfg.dataset.name, f"{cfg.dataset.name}_train.npy"
+        )
+        X = jnp.load(data_dir)
+        syn_dir = os.path.join(
+            cfg.dataset.root, "syn", cfg.dataset.name, f"/{cfg.seed}.npy"
+        )
+        X_syn = jnp.load(syn_dir)
+        results = evaluate(
+            X, X_syn, cfg.evaluate.metrics, seed=cfg.seed, runs=cfg.evaluate.runs
+        )
 
 
 if __name__ == "__main__":

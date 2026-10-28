@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# data folders
+./data/
+outputs/
+checkpoints/
