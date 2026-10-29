@@ -121,7 +121,7 @@ def train_TimeVAE(
         pbar = tqdm(range(start, epochs), total=epochs - start, desc="embedding")
         for step in pbar:
             train_loss = []
-            if step != 0:
+            if step != start:
                 train_it = iter(train)
             while True:
                 try:

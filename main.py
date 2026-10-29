@@ -24,6 +24,21 @@ def main(cfg: DictConfig):
     assert isinstance(data, dict)
     assert isinstance(model_cfg, dict)
 
+    if cfg.mode.name == "pseudo":
+        mode = OmegaConf.to_container(cfg.mode, resolve=True)
+        key = jax.random.PRNGKey(cfg.seed)
+        train_fn = get_method(mode.pop("_target_"))
+
+        name = model_cfg.pop("name")
+
+        print(f"training {name}")
+
+        train_ds = Dataset(**data, train=True)
+
+        valid_ds = Dataset(**data, train=False)
+
+        train_fn(train_ds, valid_ds, seed=cfg.seed, key=key, **mode)
+
     if cfg.mode.name == "train":
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
         model_cfg.update(checkpoint_cfg)

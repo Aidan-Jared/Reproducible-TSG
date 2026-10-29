@@ -1,11 +1,11 @@
 import os
 
 import equinox as eqx
-from orbax.checkpoint import CheckpointManager
 import orbax.checkpoint as ocp
-from jaxtyping import PyTree, PRNGKeyArray
-from grain.checkpoint import CheckpointSave, CheckpointRestore
 from grain import DatasetIterator
+from grain.checkpoint import CheckpointRestore, CheckpointSave
+from jaxtyping import PRNGKeyArray, PyTree
+from orbax.checkpoint import CheckpointManager
 
 
 def make_manager(path: str, every: int = 1000, keep: int = 3) -> CheckpointManager:

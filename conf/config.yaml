@@ -1,7 +1,7 @@
 defaults:
   - dataset: stock_short
-  - model: timevae
-  - mode: train #evaluate #
+  - model: timegan
+  - mode: pseudo #evaluate, train
   - _self_
 
 seed: 0
