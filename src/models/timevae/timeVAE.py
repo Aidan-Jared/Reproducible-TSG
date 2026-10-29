@@ -16,7 +16,7 @@ class EncoderDense(eqx.Module):
     block: list[nn.Linear]
     fc1: nn.Linear
     fc2: nn.Linear
-    inference: bool = False
+    inference: bool
 
     def __init__(
         self,
@@ -26,6 +26,7 @@ class EncoderDense(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        self.inference = False
         if hidden_sizes is None:
             hidden_sizes = [50, 100, 200]
         keys = jax.random.split(key, len(hidden_sizes) + 1)
@@ -38,14 +39,16 @@ class EncoderDense(eqx.Module):
         self.fc1 = nn.Linear(hidden_sizes[-1], latent_dim, key=keys[-2])
         self.fc2 = nn.Linear(hidden_sizes[-1], latent_dim, key=keys[-1])
 
-    def __call__(self, x: Array, *, key: PRNGKeyArray):
+    def __call__(self, x: Array, *, key: PRNGKeyArray, inference: None | bool = None):
         x = jnp.ravel(x)
 
         for layer in self.block:
             x = jax.nn.relu(layer(x))
         z_mean = self.fc1(x)
 
-        if self.inference:
+        if inference is None:
+            inference = self.inference
+        if inference:
             return z_mean
         z_log_var = self.fc2(x)
 
@@ -57,6 +60,7 @@ class DecoderDense(eqx.Module):
     fc1: nn.Linear
     t: int = eqx.field(static=True)
     c: int = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -67,6 +71,7 @@ class DecoderDense(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        self.inference = False
         if hidden_sizes is None:
             hidden_sizes = [50, 100, 200]
 
@@ -98,7 +103,7 @@ class EncoderCNN(eqx.Module):
     block: list[nn.Conv1d]
     fc1: nn.Linear
     fc2: nn.Linear
-    inference: bool = False
+    inference: bool
 
     def __init__(
         self,
@@ -108,6 +113,7 @@ class EncoderCNN(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        self.inference = False
         if hidden_sizes is None:
             hidden_sizes = [50, 100, 200]
         keys = jax.random.split(key, len(hidden_sizes) + 2)
@@ -124,22 +130,24 @@ class EncoderCNN(eqx.Module):
             for i in range(len(hidden_sizes))
         ]
 
-        t = in_channels
-        for _ in hidden_sizes:
-            t = math.ceil(t / 2)
-        flat_dim = hidden_sizes[-1] * t
+        # t = in_channels
+        # for _ in hidden_sizes:
+        #     t = math.ceil(t / 2)
+        # flat_dim = hidden_sizes[-1] * t
 
-        self.fc1 = nn.Linear(flat_dim, latent_dim, key=keys[-2])
-        self.fc2 = nn.Linear(flat_dim, latent_dim, key=keys[-1])
+        self.fc1 = nn.Linear(hidden_sizes[-1], latent_dim, key=keys[-2])
+        self.fc2 = nn.Linear(hidden_sizes[-1], latent_dim, key=keys[-1])
 
-    def __call__(self, x: Array, *, key: PRNGKeyArray):
-        x = x.T
+    def __call__(self, x: Array, *, key: PRNGKeyArray, inference: None|bool = None):
+        # x = x.T
         for layer in self.block:
             x = jax.nn.relu(layer(x))
         x = jnp.ravel(x)
         z_mean = self.fc1(x)
 
-        if self.inference:
+        if inference is None:
+            inference = self.inference  # ty: ignore[invalid-assignment]
+        if inference:
             return z_mean
         z_log_var = self.fc2(x)
 
@@ -152,6 +160,8 @@ class DecoderCNN(eqx.Module):
     fc2: nn.Linear
     t: int = eqx.field(static=True)
     c: int = eqx.field(static=True)
+    feat_dim: int = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -162,6 +172,8 @@ class DecoderCNN(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        self.inference = False
+        self.feat_dim = feat_dim
         if hidden_sizes is None:
             hidden_sizes = [50, 100, 200]
 
@@ -177,7 +189,7 @@ class DecoderCNN(eqx.Module):
 
         self.fc1 = nn.Linear(latent_dim, flat_dim, key=keys[0])
 
-        con = [latent_dim, *reversed(hidden_sizes)]
+        con = [*reversed(hidden_sizes), feat_dim]
 
         self.blocks = [
             nn.ConvTranspose1d(
@@ -193,7 +205,7 @@ class DecoderCNN(eqx.Module):
         ]
 
         self.fc2 = nn.Linear(
-            feat_dim * 2 ** len(hidden_sizes), in_channels, key=keys[-1]
+            feat_dim * in_channels, in_channels * feat_dim, key=keys[-1]
         )
 
     def __call__(self, x: Array, *, key: PRNGKeyArray):
@@ -204,13 +216,13 @@ class DecoderCNN(eqx.Module):
 
         x = jnp.ravel(x)
 
-        return self.fc2(x)
+        return self.fc2(x).reshape(-1, self.feat_dim)
 
 
 class TimeVAE(eqx.Module):
     encoder: EncoderCNN | EncoderDense
     decoder: DecoderCNN | DecoderDense
-    inference: bool = False
+    inference: bool
 
     def __init__(
         self,
@@ -222,6 +234,7 @@ class TimeVAE(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        self.inference = False
         subkey1, subkey2 = jax.random.split(key)
         if mode == "Conv":
             self.encoder = EncoderCNN(
@@ -238,8 +251,10 @@ class TimeVAE(eqx.Module):
                 in_channels, hidden_sizes, latent_dim, feat_dim, key=subkey2
             )
 
-    def __call__(self, x: Array, *, key: PRNGKeyArray):
-        if self.inference:
+    def __call__(self, x: Array, *, key: PRNGKeyArray, inference: None | bool = None):
+        if inference is None:
+            inference = self.inference  # ty: ignore[invalid-assignment]
+        if inference:
             z = self.encoder(x, key=key)
             return self.decoder(z, key=key)
         else:

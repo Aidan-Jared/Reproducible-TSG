@@ -1,12 +1,7 @@
-from operator import ne
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, PRNGKeyArray, PyTree
-from numpy import asmatrix
-from optax import GradientTransformationExtraArgs, adamw
-from tqdm import tqdm
+from jaxtyping import Array, PRNGKeyArray
 
 
 class SamePadConv(eqx.Module):
@@ -141,7 +136,7 @@ class TS2Encoder(eqx.Module):
 
     def __call__(self, x, mask=None, *, key: PRNGKeyArray):
         nan_mask = jnp.any(jnp.isnan(x), -1, keepdims=True)
-        x = jnp.where(nan_mask, 0.0 , x)
+        x = jnp.where(nan_mask, 0.0, x)
         # x = x.at[nan_mask].set(0)
 
         x = jax.vmap(self.input_fc)(x)

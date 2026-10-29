@@ -5,7 +5,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, PRNGKeyArray, PyTree
-from optax import GradientTransformationExtraArgs, adam
+from optax import GradientTransformationExtraArgs, adam, chain, contrib
 from tqdm import tqdm
 
 from src.models.utils import make_manager, restore, save
@@ -39,13 +39,13 @@ def model_forward(model: TimeVAE, x: Array, key: PRNGKeyArray):
     return model(x, key=key)
 
 
-@jax.tree_util.Partial(jax.jit, static_argnames="r_wt")
+@jax.tree_util.Partial(eqx.filter_jit)
 def _step(model, x, keys, r_wt=3.0):
     x_syn, z_mean, z_log_var = model_forward(model, x, keys)
     return loss(x, x_syn, z_mean, z_log_var, r_wt)
 
 
-@jax.tree_util.Partial(jax.jit, static_argnames="r_wt")
+@jax.tree_util.Partial(eqx.filter_jit)
 def train_step(
     model: TimeVAE,
     x: Array,
@@ -58,9 +58,9 @@ def train_step(
 
     loss, grads = eqx.filter_value_and_grad(_step)(model, x, keys, r_wt)
     updates, opt_state = optim.update(
-        grads, opt_state, eqx.filter(model, eqx.is_inexact_array)
+        grads, opt_state, eqx.filter(model, eqx.is_inexact_array), value=loss
     )
-    return eqx.apply_updates(model, updates), loss
+    return eqx.apply_updates(model, updates), loss, opt_state
 
 
 def train_TimeVAE(
@@ -81,15 +81,22 @@ def train_TimeVAE(
         in_channels=seq_len,
         latent_dim=kwargs["latent_dim"],
         feat_dim=feat_dim,
-        hidden_sizes=kwargs["hidden_sizes"],
+        hidden_sizes=kwargs["hidden_layer_sizes"],
         key=subkey,
     )
-    model = eqx.nn.inference_mode(model, False)
+    # model = eqx.nn.inference_mode(model, False)
 
     train = dataloader(train_ds, batch_size=kwargs["batch_size"], seed=seed)
     test = dataloader(test_ds, batch_size=kwargs["batch_size"], seed=seed)
+    train_it = iter(train)
 
-    optim = adam(lr)
+    optim = chain(
+        adam(lr, b1=0.9, b2=0.999, eps=1e-7),
+        contrib.reduce_on_plateau(
+            patience=30,
+            factor=0.5,
+        ),
+    )
 
     opt_state = optim.init(eqx.filter(model, eqx.is_inexact_array))
 
@@ -100,7 +107,7 @@ def train_TimeVAE(
         "key": key,
     }
 
-    (state, start, train_it, meta) = restore(mgr, state, train)
+    (state, start, train_it, meta) = restore(mgr, state, train_it)
 
     shard = Sharding()
     model = shard.replicate(state["model"])
@@ -114,28 +121,32 @@ def train_TimeVAE(
         pbar = tqdm(range(start, epochs), total=epochs - start, desc="embedding")
         for step in pbar:
             train_loss = []
-            train_it = iter(train)
-            for x in train:
-                x = next(train_it)
-                key, subkey = jax.random.split(key)
-                model, loss = train_step(model, x, optim, opt_state, subkey, r_wt)
-                train_loss.append(loss)
+            if step != 0:
+                train_it = iter(train)
+            while True:
+                try:
+                    x = next(train_it)
+                    key, subkey = jax.random.split(key)
+                    model, loss, opt_state = train_step(
+                        model, x, optim, opt_state, subkey, r_wt
+                    )
+                    train_loss.append(loss)
+                    save(mgr, step + 1, model, opt_state, key, train_it)
 
-                save(mgr, step + 1, model, opt_state, key, train)
+                except StopIteration:
+                    break
             test_loss = []
             for x_test in test:
-                key, subkey = jax.random.split(key)
-                test_loss.append(_step(model, x_test, subkey, r_wt))
+                key, *keys = jax.random.split(key, x_test.shape[0] + 1)
+                keys = jnp.stack(keys)
+                test_loss.append(_step(model, x_test, keys, r_wt))
+
             pbar.set_postfix(
                 {
                     "train_loss": jnp.mean(jnp.array(train_loss)),
                     "test loss": jnp.mean(jnp.array(test_loss)),
                 }
             )
-
-            train_loss = []
-            test_loss = []
-
     meta["done"] = True
     save(mgr, step + 1, model, opt_state, key, train)
     model = eqx.nn.inference_mode(model, True)

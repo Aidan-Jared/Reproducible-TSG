@@ -24,7 +24,7 @@ class Sharding:
 @jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None, None))
 def _step(model: Module, key: PRNGKeyArray, seq_len: int, dim: int) -> Array:
     z = jax.random.uniform(key, shape=(seq_len, dim), minval=0, maxval=1)
-    return model(z)
+    return model(z, key=key)
 
 
 def generate(model: Module, data: Array, *, key: PRNGKeyArray) -> Array:

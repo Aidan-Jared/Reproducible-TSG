@@ -71,6 +71,6 @@ class TimeGAN(eqx.Module):
         self.recovery = recovery
         self.generator = generator
 
-    def __call__(self, x: Array) -> Array:
+    def __call__(self, x: Array, *, key: PRNGKeyArray) -> Array:
         e_hat = self.generator(x)
         return self.recovery(e_hat)

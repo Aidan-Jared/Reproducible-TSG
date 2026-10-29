@@ -1,7 +1,9 @@
-_target_: src.models.timegan.train_TimeVAE
+_target_: src.models.train_TimeVAE
 name: TimeVAE
 latent_dim: 8
 hidden_layer_sizes: [50, 100, 200]
 batch_size: 16
+epochs: 1000
+lr: 0.001
 r_wt: 3.0
 Mode: Conv #Dense
