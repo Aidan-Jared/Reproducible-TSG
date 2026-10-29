@@ -203,16 +203,15 @@ def dataloader(
     num_epochs: int | None = None,
     batch_size: int = 16,
     seed: int | None = 0,
+    repeat: bool = False,
 ):
     shard = Sharding()
     ds = grain.MapDataset.source(source)
     if seed is not None:
         ds = ds.shuffle(seed=seed)
-    ds = (
-        ds.repeat(num_epochs=num_epochs)
-        .batch(batch_size=batch_size, drop_remainder=True)
-        .to_iter_dataset()
-    )
+    if repeat:
+        ds = ds.repeat(num_epochs=num_epochs)
+    ds = ds.batch(batch_size=batch_size, drop_remainder=True).to_iter_dataset()
 
     return grain.experimental.device_put(
         ds=ds, device=shard.data, cpu_buffer_size=4, device_buffer_size=2

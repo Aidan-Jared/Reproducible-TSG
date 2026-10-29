@@ -157,7 +157,9 @@ def train_TimeGAN(
     **kwargs,
 ):
     keys = jax.random.split(key, 5)
-    train = dataloader(train_ds, batch_size=kwargs["batch_size"], seed=seed)
+    train = dataloader(
+        train_ds, batch_size=kwargs["batch_size"], seed=seed, repeat=True
+    )
     # test = dataloader(test_ds, **kwargs)
     in_channels = train_ds._data.shape[-1]
     emb = RNNBlock(
