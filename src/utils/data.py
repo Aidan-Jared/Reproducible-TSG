@@ -202,15 +202,14 @@ def dataloader(
     num_epochs: int | None = None,
     batch_size: int = 16,
     seed: int | None = 0,
+    repeat: bool = False,
 ):
     ds = grain.MapDataset.source(source)
     if seed is not None:
         ds = ds.shuffle(seed=seed)
-    ds = (
-        ds.repeat(num_epochs=num_epochs)
-        .batch(batch_size=batch_size, drop_remainder=True)
-        .to_iter_dataset()
-    )
+    if repeat:
+        ds = ds.repeat(num_epochs=num_epochs)
+    ds = ds.batch(batch_size=batch_size, drop_remainder=True).to_iter_dataset()
 
     devices = jax.devices()
     if len(devices) > 1:

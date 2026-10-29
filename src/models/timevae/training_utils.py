@@ -1,2 +1,140 @@
-def train_TimeVAE():
-    pass
+from itertools import zip_longest
+import os
+import sys
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, PRNGKeyArray, PyTree
+from optax import adam, GradientTransformationExtraArgs
+from tqdm import tqdm
+
+from src.models.utils import make_manager, restore, save
+from src.utils import Dataset, dataloader
+
+sys.path.insert(0, os.getcwd())
+
+from .timeVAE import TimeVAE
+
+
+def reconstruction_loss(X: Array, X_syn: Array):
+    err = jnp.sum(jnp.pow(X - X_syn, 2))
+    x_r = jnp.mean(X, axis=2)
+    x_r_syn = jnp.mean(X_syn, axis=2)
+    return err + jnp.sum(jnp.pow(x_r - x_r_syn, 2))
+
+
+def kl_loss(z_mean: Array, z_log_var: Array):
+    kl = -0.5 * (1 + z_log_var - jnp.square(z_mean) - jnp.exp(z_log_var))
+    return jnp.sum(jnp.sum(kl, axis=1))
+
+
+def loss(X: Array, X_syn: Array, z_mean: Array, z_log_var: Array, r_wt: float = 3.0):
+    rec = reconstruction_loss(X, X_syn)
+    kl = kl_loss(z_mean, z_log_var)
+    return r_wt * rec + kl
+
+
+@jax.tree_util.Partial(jax.vmap, in_axes=(None, 0, 0))
+def model_forward(model: TimeVAE, x: Array, key: PRNGKeyArray):
+    return model(x, key=key)
+
+
+@jax.tree_util.Partial(jax.jit, static_argnames="r_wt")
+def _step(model, x, keys, r_wt=3.0):
+    x_syn, z_mean, z_log_var = model_forward(model, x, keys)
+    return loss(x, x_syn, z_mean, z_log_var, r_wt)
+
+
+@jax.tree_util.Partial(jax.jit, static_argnames="r_wt")
+def train_step(
+    model: TimeVAE,
+    x: Array,
+    optim: GradientTransformationExtraArgs,
+    opt_state: PyTree,
+    key: PRNGKeyArray,
+    r_wt: float = 3.0,
+):
+    keys = jax.random.split(key, x.shape[0])
+
+    loss, grads = eqx.filter_value_and_grad(_step)(model, x, keys, r_wt)
+    updates, opt_state = optim.update(
+        grads, opt_state, eqx.filter(model, eqx.is_inexact_array)
+    )
+    return eqx.apply_updates(model, updates), loss
+
+
+def train_TimeVAE(
+    train_ds: Dataset,
+    test_ds: Dataset,
+    lr: float,
+    epochs: int,
+    print_every: int = 100,
+    *,
+    seed: int,
+    key: PRNGKeyArray,
+    **kwargs,
+):
+    key, subkey = jax.random.split(key)
+    in_channels = train_ds._data.shape[-1]
+    model = TimeVAE(
+        in_channels=in_channels,
+        latent_dim=kwargs["latent_dim"],
+        feat_dim=kwargs["feat_dim"],
+        hidden_sizes=kwargs["hidden_sizes"],
+        key=subkey,
+    )
+    model = eqx.nn.inference_mode(model, False)
+    train = dataloader(train_ds, batch_size=kwargs["batch_size"], seed=seed)
+    test = dataloader(test_ds, batch_size=kwargs["batch_size"], seed=seed)
+
+    optim = adam(lr)
+
+    opt_state = optim.init(eqx.filter(model, eqx.is_inexact_array))
+
+    mgr = make_manager(kwargs["dir"], kwargs["every"], kwargs["keep"])
+    state = {
+        "model": model,
+        "opt": opt_state,
+        "key": key,
+    }
+
+    (state, start, train_it, meta) = restore(mgr, state, train)
+
+    model = state["model"]
+    opt_state = state["opt"]
+    key = state["key"]
+    if not "r_wt" in meta:
+        meta["r_wt"] = kwargs["r_wt"]
+    r_wt = meta["r_wt"]
+
+    if start < epochs:
+        pbar = tqdm(range(start, epochs), total=epochs - start, desc="embedding")
+        for step in pbar:
+            train_loss = []
+            train_it = iter(train)
+            for x in train:
+                x = next(train_it)
+                key, subkey = jax.random.split(key)
+                model, loss = train_step(model, x, optim, opt_state, subkey, r_wt)
+                train_loss.append(loss)
+
+                save(mgr, step + 1, model, opt_state, key, train)
+            test_loss = []
+            for x_test in test:
+                key, subkey = jax.random.split(key)
+                test_loss.append(_step(model, x_test, subkey, r_wt))
+            pbar.set_postfix(
+                {
+                    "train_loss": jnp.mean(jnp.array(train_loss)),
+                    "test loss": jnp.mean(jnp.array(test_loss)),
+                }
+            )
+
+            train_loss = []
+            test_loss = []
+
+    meta["done"] = True
+    save(mgr, step + 1, model, opt_state, key, train)
+    model = eqx.nn.inference_mode(model, True)
+    return model
