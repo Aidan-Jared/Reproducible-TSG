@@ -1,0 +1,14 @@
+_target_: src.models.train_TTSGAN
+name: TTSGAN
+max_iter: 50000
+batch_size: 64
+gen_batch_size: 64
+optimizer: adam
+lr: 0.0002
+d_lr: 0.0002
+wd: 0.0
+b1: 0.0
+b2 0.9
+latent_dim: 100
+loss: lsgan
+phi: 1

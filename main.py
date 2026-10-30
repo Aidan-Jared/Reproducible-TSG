@@ -3,6 +3,7 @@ import logging
 import os
 from time import time
 
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 logging.getLogger("orbax").setLevel(logging.WARNING)
 logging.getLogger("jax").setLevel(logging.WARNING)
 logging.getLogger("absl").setLevel(logging.WARNING)

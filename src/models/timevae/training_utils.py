@@ -131,7 +131,7 @@ def train_TimeVAE(
                         model, x, optim, opt_state, subkey, r_wt
                     )
                     train_loss.append(loss)
-                    save(mgr, step + 1, model, opt_state, key, train_it)
+                    save(mgr, step + 1, model, opt_state, key, train_it, **meta)
 
                 except StopIteration:
                     break
@@ -148,6 +148,6 @@ def train_TimeVAE(
                 }
             )
     meta["done"] = True
-    save(mgr, step + 1, model, opt_state, key, train)
+    save(mgr, step + 1, model, opt_state, key, train_it, **meta)
     model = eqx.nn.inference_mode(model, True)
     return model
