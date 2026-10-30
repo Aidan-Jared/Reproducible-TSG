@@ -1,0 +1,7 @@
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+nixpkgs:
+  allowUnfree: true
+  cudaSupport: true
+  # cudaCapabilities: ["8.6"]   # set to your GPU's compute capability

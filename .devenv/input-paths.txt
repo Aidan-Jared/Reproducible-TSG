@@ -1,0 +1,10 @@
+/home/ava/.config/nixpkgs/overlays
+/home/ava/.config/nixpkgs/overlays.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/.devenv/bootstrap/bootstrapLib.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/.devenv/bootstrap/default.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/.devenv/bootstrap/resolve-lock.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/.env
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/devenv.local.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/devenv.lock
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/devenv.nix
+/home/ava/Documents/Code/ml_projects/jaxTSGBench/devenv.yaml
