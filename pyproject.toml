@@ -1,10 +1,10 @@
 [project]
 name = "jaxtsgbench"
 version = "0.1.0"
-description = "Add your description here"
+description = "Porting of TSGBench to jax/eqxinox with clearer processing"
 readme = "README.md"
 authors = [
-    { name = "Aidan-Jared", email = "AidanJared42@gmail.com" }
+    { name = "Aidan-Jared", email = "AidanJared42@tutamail.com" }
 ]
 requires-python = ">=3.13"
 dependencies = [

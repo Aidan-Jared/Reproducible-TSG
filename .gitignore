@@ -12,5 +12,9 @@ wheels/
 # data folders
 ./data/
 *.npy
+
+
+# run information
 outputs/
+multirun/
 checkpoints/
