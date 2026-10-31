@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+from time import time
 
 logging.getLogger("orbax").setLevel(logging.WARNING)
 logging.getLogger("jax").setLevel(logging.WARNING)
@@ -37,8 +39,18 @@ def main(cfg: DictConfig):
 
         print(f"training {name}")
 
+        start = time()
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
+        end = time()
+
+        training_time = end - start
+
+        start = time()
         syn_data = generate(model, train_ds._data, key=subkey2)
+        end = time()
+
+        gen_time = end - start
+
         # lo, hi = train_ds.minmax
         # syn_data = syn_data * (hi - lo) + lo
         out_dir = os.path.join(cfg.dataset.root, "syn", cfg.dataset.name)
@@ -47,6 +59,11 @@ def main(cfg: DictConfig):
             os.path.join(out_dir, f"{name}_{cfg.seed}.npy"),
             jnp.asarray(syn_data),
         )
+
+        time_data = {"train time": training_time, "gen time": gen_time}
+
+        with open(cfg.save + "_time.json", "w") as f:
+            json.dump(time_data, f)
 
     if cfg.mode.name == "evaluate":
         data_dir = os.path.join(
@@ -63,6 +80,8 @@ def main(cfg: DictConfig):
         results = evaluate(
             X, X_syn, cfg.mode.metrics, seed=cfg.seed, runs=cfg.mode.runs
         )
+        with open(cfg.save + "_metrics.json", "w") as f:
+            json.dump(results, f)
 
 
 if __name__ == "__main__":

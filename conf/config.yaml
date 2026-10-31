@@ -5,6 +5,7 @@ defaults:
   - _self_
 
 seed: 0
+save: data/results/${dataset.name}/${hydra:runtime.choices.model}_seed${seed}
 
 checkpoint:
   dir: checkpoints/${dataset.name}/${hydra:runtime.choices.model}_seed${seed}
