@@ -1,4 +1,5 @@
 import re
+
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -22,7 +23,7 @@ def just_copy_shuffle(X: Array, k: float, replace: bool = False, *, key: PRNGKey
     subset = int(X.shape[0] * k)
     shuffle = X[:subset]
     unchanged = X[subset:]
-    idx = jr.choice(key, subset, replace=replace)
+    idx = jr.choice(key, subset, shape=(shuffle.shape[0],), replace=replace)
     return jnp.concatenate([shuffle[idx], unchanged])
 
 

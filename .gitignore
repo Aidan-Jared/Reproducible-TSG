@@ -14,3 +14,4 @@ wheels/
 *.npy
 outputs/
 checkpoints/
+multirun/

@@ -31,13 +31,22 @@ def main(cfg: DictConfig):
 
         name = model_cfg.pop("name")
 
-        print(f"training {name}")
+        print(f"generating psuedo data from {data['name']} and {name}")
+
+        syn_dir = os.path.join(
+            cfg.dataset.root,
+            "syn",
+            cfg.dataset.name,
+            f"{cfg.model.name}_{cfg.seed}.npy",
+        )
+        X_syn = jnp.load(syn_dir)
 
         train_ds = Dataset(**data, train=True)
+        mode["model"] = name
 
-        valid_ds = Dataset(**data, train=False)
+        # valid_ds = Dataset(**data, train=False)
 
-        train_fn(train_ds, valid_ds, seed=cfg.seed, key=key, **mode)
+        train_fn(train_ds._data, X_syn, seed=cfg.seed, key=key, **mode)
 
     if cfg.mode.name == "train":
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
