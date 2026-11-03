@@ -1,9 +1,157 @@
+import re
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jaxwavelets as wt
 from jaxtyping import Array, PRNGKeyArray
 from statsmodels.tsa.seasonal import STL
+
+
+def just_copy_shuffle(X: Array, k: float, replace: bool = False, *, key: PRNGKeyArray):
+    """
+    Copy and shuffle kappa training records, optionally sampling with replacement.
+    if kappa is 0.0 the input is returned
+
+    """
+    if k == 1.0:
+        idx = jr.choice(key, X.shape[0], replace=replace)
+        return X[idx]
+    if k == 0.0:
+        return X
+
+    subset = int(X.shape[0] * k)
+    shuffle = X[:subset]
+    unchanged = X[subset:]
+    idx = jr.choice(key, subset, replace=replace)
+    return jnp.concatenate([shuffle[idx], unchanged])
+
+
+def subset_copy(X: Array, k: float, *, key: PRNGKeyArray):
+    """Repeat a random subset while retaining every selected record."""
+    if k == 0.0:
+        return X
+    if k == 1.0:
+        return X[jr.permutation(key, X.shape[0])]
+    subset = int(X.shape[0] * k)
+
+    (k1, k2, k3) = jax.random.split(key, 3)
+
+    retained = jr.permutation(k1, X.shape[0])[:subset]
+    shuffle = jr.choice(k2, retained, shape=(X.shape[0] - subset,))
+
+    idx = jnp.concatenate(
+        [retained, shuffle],
+    )
+
+    return X[jr.permutation(k3, idx)]
+
+
+def copy_mixture(X: Array, X_syn: Array, k: float, *, key: PRNGKeyArray):
+    if k == 0.0:
+        return X_syn
+    if k == 1.0:
+        return X
+
+    subset = int(X.shape[0] * k)
+
+    k1, k2 = jr.split(key)
+
+    rows = jr.permutation(k1, X.shape[0])[:subset]
+    donors = jr.permutation(k2, X.shape[0])[:subset]
+
+    return X_syn.at[rows].set(X[donors])
+
+
+def segment_copy(X: Array, X_syn: Array, k: float, *, key: PRNGKeyArray):
+    if k == 0.0:
+        return X_syn
+    if k == 1.0:
+        return X
+
+    n, length, C = X.shape
+
+    budget = int(X.shape[0] * k)
+    block = int(X.shape[0] * k / 2)
+
+    starts = jnp.arange(0, length, block)
+    n_blocks = starts.shape[0]
+    offs = jnp.arange(block)
+
+    def _swap(x_syn, key, train):
+        k1, k2, k3 = jr.split(key, 3)
+        targets = jr.permutation(k1, starts)
+        donors = jr.randint(k2, (n_blocks,), 0, n)
+        sources = jr.randint(k3, (n_blocks,), 0, length - block + 1)
+
+        w = jnp.minimum(length - targets, block)
+        c = jnp.minimum(jnp.cumsum(w), budget)
+        a = c - jnp.concatenate([jnp.zeros(1, c.dtype), c[:-1]])
+
+        vals = train[donors[:, None], sources[:, None] + offs]
+        mask = offs < a[:, None]
+        dst = jnp.where(mask, targets[:, None] + offs, length)
+
+        return x_syn.at[dst.ravel()].set(vals.reshape(-1, C), mode="drop")
+
+    keys = jr.split(key, n)
+
+    return jax.vmap(_swap, in_axes=(0, 0, None))(X_syn, keys, X)
+
+
+def channel_shuffle(X: Array, k: float, *, key: PRNGKeyArray):
+    if k == 0.0:
+        return X
+    if X.shape[2] < 2:
+        raise ValueError("ChannelShuffle requires at least two channels.")
+    subset = int(X.shape[0] * k)
+    subkey, key = jax.random.split(key)
+    rows = jr.permutation(subkey, X.shape[0])[:subset]
+
+    def _swap(x, key):
+        idx = jr.permutation(key, rows)
+        return x.at[rows].set(x[idx])
+
+    keys = jr.split(key, X.shape[2])
+    return jax.vmap(_swap, in_axes=(2, 0), out_axes=2)(X, keys)
+
+
+def time_shuffle(X: Array, k: float, block_size: int = 1, *, key: PRNGKeyArray):
+    if k == 0.0:
+        return X
+    n, l, _ = X.shape
+    if block_size < 1:
+        raise ValueError("block_size must be positive")
+    if block_size >= l:
+        raise ValueError("TimeShuffle requires at least two time blocks.")
+
+    n_blocks = l // block_size
+
+    starts = jnp.arange(n_blocks) * block_size
+
+    lens = jnp.minimum(block_size, l - starts)
+
+    subset = int(X.shape[0] * k)
+
+    k1, k2 = jr.split(key)
+
+    sel = jnp.zeros(n, jnp.bool).at[jr.permutation(k1, n)[:subset]].set(True)
+
+    t = jnp.arange(l)
+
+    def _order(key):
+        perm = jr.permutation(key, n_blocks)
+
+        pl = lens[perm]
+        ends = jnp.cumsum(pl)
+        offsets = ends - pl
+        j = jnp.searchsorted(ends, t, side="right")
+
+        return starts[perm[j]] + (t - offsets[j])
+
+    orders = jax.vmap(_order)(jr.split(k2, n))
+    shuffled = jnp.take_along_axis(X, orders[..., None], axis=1)
+
+    return jnp.where(sel[:, None, None], shuffled, X)
 
 
 def gaussian_noise(X: Array, k: float, *, key: PRNGKeyArray):
@@ -77,7 +225,7 @@ def stl(X: Array, k: float, *, key: PRNGKeyArray):
     r = jnp.zeros_like(X)
     for b in range(batch):
         for c in range(channels):
-            stl = STL(X[b, :, c], period = 12)
+            stl = STL(X[b, :, c], period=12)
 
             res = stl.fit()
 
