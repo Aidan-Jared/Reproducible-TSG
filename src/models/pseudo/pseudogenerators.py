@@ -5,12 +5,12 @@ import numpy as np
 #helpers
 
 def _count(fraction: float, size: int) -> int:
-    """Convert a fraction into a nearest-integer count, rounding up at >0.5."""
+    """Convert a fraction into a nearest-integer count, rounding up at 0.5."""
     if not 0 <= fraction <= 1:
         raise ValueError("fraction must be between 0 and 1")
     return int(np.floor(fraction * size + 0.5))
 
-#pseudogenerators
+#memorisation of training data
 
 def just_copy_shuffle(train, rng, replace: bool = False):
     """Copy and shuffle training records, optionally sampling with replacement."""
@@ -37,6 +37,7 @@ def subset_copy(train, rng, keep_fraction: float = 0.1):
     indices = np.concatenate((retained, rng.choice(retained, len(train) - size)))
     return train[rng.permutation(indices)]
 
+# training data injection into the outputs of a real generator
 
 def copy_mixture(train, rng, base, fraction: float = 0.5):
     """Replace a fraction of model baseline outputs with training records."""
@@ -71,6 +72,7 @@ def segment_copy(train, rng, base, fraction: float = 0.5,
             remaining -= width
     return output
 
+#structural corruption
 
 def channel_shuffle(train, rng, fraction: float = 1.0):
     """Permute channel trajectories independently across selected records."""
@@ -99,18 +101,5 @@ def time_shuffle(train, rng, fraction: float = 1.0, block_size: int = 1):
         output[row] = train[row, order]
     return output
 
-
-def mode_drop(train, rng, labels, fraction: float = 1.0, label=None):
-    """Replace records from one mode, defaulting to the smallest mode."""
-    groups, counts = np.unique(labels, return_counts=True)
-    if len(groups) < 2:
-        raise ValueError("ModeDrop requires at least two modes.")
-    target = groups[np.argmin(counts)] if label is None else label
-    if target not in groups:
-        raise ValueError(f"label {target!r} does not occur in the training labels")
-    selected = np.flatnonzero(labels == target)
-    rows = rng.permutation(selected)[:_count(fraction, len(selected))]
-    donors = np.flatnonzero(labels != target)
-    output = train.copy()
-    output[rows] = train[rng.choice(donors, len(rows))]
-    return output
+#mode drop (interpretaive selective supression based on labels applied to the DS)
+# TODO: rewrite with concrete example for stocks classifying windows according to price trends (rising, falling, stable)
