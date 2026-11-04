@@ -27,6 +27,7 @@ def main(cfg: DictConfig):
 
     if cfg.mode.name == "pseudo":
         mode = OmegaConf.to_container(cfg.mode, resolve=True)
+        assert isinstance(mode, dict)
         key = jax.random.PRNGKey(cfg.seed)
         train_fn = get_method(mode.pop("_target_"))
 
@@ -53,7 +54,8 @@ def main(cfg: DictConfig):
 
         name = model_cfg.pop("name")
 
-        print(f"training {name}")
+        devices = " ".join(str(d) for d in jax.devices())
+        print(f"training {name} on{devices}")
 
         start = time()
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)

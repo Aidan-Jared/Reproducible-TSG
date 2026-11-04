@@ -10,9 +10,8 @@ wheels/
 .venv
 
 # data folders
-./data/
+./data/*
 *.npy
-
 
 # run information
 outputs/

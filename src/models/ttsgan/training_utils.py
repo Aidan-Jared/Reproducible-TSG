@@ -102,10 +102,15 @@ def disc_step(
     key: PRNGKeyArray,
     **kwargs,
 ):
-    k1, k2, k3 = jax.random.split(key, 3)
-    real_validity = forward(disc, x, k1)
-    fake = jax.lax.stop_gradient(forward(gen, z, k2))
-    fake_validity = forward(disc, fake, k3)
+    key, *keys = jax.random.split(key, x.shape[0] + 1)
+    keys = jnp.stack(keys)
+    real_validity = forward(disc, x, keys)
+    key, *keys = jax.random.split(key, x.shape[0] + 1)
+    keys = jnp.stack(keys)
+    fake = jax.lax.stop_gradient(forward(gen, z, keys))
+    key, *keys = jax.random.split(key, x.shape[0] + 1)
+    keys = jnp.stack(keys)
+    fake_validity = forward(disc, fake, keys)
 
     if kwargs["loss"] == "hinge":
         return hinge_loss(real_validity, fake_validity)
@@ -158,18 +163,19 @@ def gen_step(
 
         if kwargs["loss"] == "standard":
             g_loss = standard_loss_gen(fake_validity) / kwargs["accumulated_times"]
-        if kwargs["loss"] == "lsgan":
+        elif kwargs["loss"] == "lsgan":
             g_loss = lsgan_gen(fake_validity) / kwargs["accumulated_times"]
-        if kwargs["loss"] == "wgangp-mode":
+        elif kwargs["loss"] == "wgangp-mode":
             g_loss = (
                 wgangp_gen(g, fake_validity, z, **kwargs) / kwargs["accumulated_times"]
             )
         else:
             g_loss = -jnp.mean(fake_validity) / kwargs["accumulated_times"]
         loss += g_loss
-    return loss
+    return loss.sum()
 
 
+@eqx.filter_jit
 def train_step(
     gen: Generator,
     disc: Discriminator,
@@ -183,7 +189,7 @@ def train_step(
     **kwargs,
 ) -> tuple[Array, Array, Generator, Discriminator, PyTree, PyTree]:
     k1, k2 = jax.random.split(key)
-    z = jax.random.normal(k1, X.shape)
+    z = jax.random.uniform(k1, (X.shape[0], kwargs["latent_dim"]))
 
     d_loss, grads = eqx.filter_value_and_grad(disc_step)(
         disc, gen, X, z, key=k1, **kwargs
@@ -210,7 +216,6 @@ def train_TTSGAN(
     train_ds: Dataset,
     test_ds: Dataset,
     lr: float,
-    iterations: int,
     print_every: int = 100,
     *,
     seed: int,
@@ -227,37 +232,48 @@ def train_TTSGAN(
     gen = Generator(
         seq_len,
         patch_size=kwargs["patch_size"],
-        channels=kwargs["in_channels"],
+        channels=feat_dim,
         latent_dim=kwargs["latent_dim"],
+        forward_drop=kwargs["dropout"],
+        attn_drop=kwargs["dropout"],
         key=subkey1,
     )
 
     disc = Discriminator(
         seq_len,
         patch_size=kwargs["patch_size"],
-        in_channels=kwargs["in_channels"],
+        in_channels=feat_dim,
+        forward_drop=kwargs["dropout"],
+        attn_drop=kwargs["dropout"],
         key=subkey2,
     )
 
+    if kwargs["lr_schedule"] == None:
+        g_lr = lr
+        d_lr = kwargs["d_lr"]
+    else:
+        g_lr = linear_schedule(lr, 0.0, kwargs["max_iter"])
+        d_lr = linear_schedule(kwargs["d_lr"], 0.0, kwargs["max_iter"])
+
     if kwargs["optimizer"] == "adam":
         g_optim = adam(
-            linear_schedule(lr, 0.0, iterations),
+            g_lr,
             b1=kwargs["b1"],
             b2=kwargs["b2"],
         )
         d_optim = adam(
-            linear_schedule(kwargs["d_lr"], 0.0, iterations),
+            d_lr,
             b1=kwargs["b1"],
             b2=kwargs["b2"],
         )
 
     if kwargs["optimizer"] == "adamw":
         g_optim = adamw(
-            linear_schedule(lr, 0.0, iterations),
+            g_lr,
             weight_decay=kwargs["weight_decay"],
         )
         d_optim = adamw(
-            linear_schedule(kwargs["d_lr"], 0.0, iterations),
+            d_lr,
             weight_decay=kwargs["weight_decay"],
         )
 
@@ -267,11 +283,15 @@ def train_TTSGAN(
     g_opt_state = g_optim.init(eqx.filter(gen, eqx.is_inexact_array))
     d_opt_state = d_optim.init(eqx.filter(disc, eqx.is_inexact_array))
 
-    epochs = jnp.ceil(iterations / (train.shape[0] // kwargs["batch_size"]))
+    epochs = (
+        jnp.ceil(kwargs["max_iter"] / (train_ds._data.shape[0] // kwargs["batch_size"]))
+        .astype(jnp.int32)
+        .item()
+    )
 
     mgr = make_manager(kwargs["dir"], kwargs["every"], kwargs["keep"])
     state = {
-        "model": (gen, disc),
+        "models": (gen, disc),
         "opt": (g_opt_state, d_opt_state),
         "key": key,
     }
@@ -279,7 +299,7 @@ def train_TTSGAN(
     (state, start, train_it, meta) = restore(mgr, state, train_it)
 
     shard = Sharding()
-    model = shard.replicate(state["model"])
+    model = shard.replicate(state["models"])
     opt_state = shard.replicate(state["opt"])
     key = shard.replicate(state["key"])
 
@@ -331,7 +351,9 @@ def train_TTSGAN(
             d_test = []
             for x_test in test:
                 key, subkey = jax.random.split(key)
-                z = jax.random.uniform(subkey, x_test.shape, dtype=jnp.float32)
+                z = jax.random.uniform(
+                    subkey, (x_test.shape[0], kwargs["latent_dim"]), dtype=jnp.float32
+                )
                 g = forward(gen, z, jax.random.split(key, z.shape[0]))
                 fake_validity = forward(disc, g, jax.random.split(key, g.shape[0]))
                 real_validity = forward(disc, x_test, jax.random.split(key, g.shape[0]))

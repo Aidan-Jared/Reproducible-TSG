@@ -1,7 +1,7 @@
 defaults:
   - dataset: stock_short
-  - model: timegan
-  - mode: pseudo #evaluate, train
+  - model: ttsgan
+  - mode:  train #evaluate, , pseudo
   - _self_
 
 seed: 0

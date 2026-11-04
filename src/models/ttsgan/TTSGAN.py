@@ -22,6 +22,7 @@ class EncoderBlock(eqx.Module):
         forward_drop: float = 0.5,
         *,
         key: PRNGKeyArray,
+        **kwargs,
     ):
         self.inference = False
         k1, k2 = jax.random.split(key)
@@ -77,15 +78,14 @@ class PatchEmbedding(eqx.Module):
         self.projection = nn.Linear(patch_size * in_channels, emb_size, key=k1)
         self.patch_size = patch_size
 
-        self.cls_tokens = jax.random.normal(k2, shape=(1, 1, emb_size))
+        self.cls_tokens = jax.random.normal(k2, shape=(1, emb_size))
         self.positions = jax.random.normal(
             k3, shape=((seq_length // patch_size) + 1, emb_size)
         )
 
     def __call__(self, x: Array) -> Array:
-        x = rearrange(x, "c (h s1) (w s2) -> (h w) (s1 s2 c)", s1=1, s2=self.patch_size)
-
-        x = self.projection(x)
+        x = rearrange(x, "... (w s) c -> ... w (s c)", s=self.patch_size)
+        x = jax.vmap(self.projection, in_axes=(0))(x)
         x = jnp.concatenate([self.cls_tokens, x], axis=0)
         return x + self.positions
 
@@ -120,7 +120,6 @@ class Generator(eqx.Module):
         seq_len: int,
         patch_size: int = 15,
         channels: int = 3,
-        num_classes: int | None = 9,
         latent_dim: int = 100,
         embeded_dim: int = 100,
         depth: int = 3,
@@ -137,7 +136,7 @@ class Generator(eqx.Module):
         self.embeded_dim = embeded_dim
         self.channels = channels
         self.l1 = nn.Linear(latent_dim, seq_len * embeded_dim, key=k1)
-        self.pos_emb = jnp.zeros((1, seq_len, embeded_dim), jnp.float32)
+        self.pos_emb = jnp.zeros((seq_len, embeded_dim), jnp.float32)
         self.block1 = Encoder(
             depth=depth,
             emb_size=embeded_dim,
@@ -150,19 +149,17 @@ class Generator(eqx.Module):
         self.deconv = nn.Conv2d(embeded_dim, channels, 1, 1, 0, key=k3)
 
     def __call__(self, x: Array, *, key: PRNGKeyArray):
-        x = self.l1(x).reshape(-1, self.seq_len, self.embeded_dim)
+        x = self.l1(x).reshape(self.seq_len, self.embeded_dim)
 
         x = x + self.pos_emb
 
-        H, W = 1, self.seq_len
-
         x = self.block1(x, key=key)
 
-        x = x.reshape(1, x.shape[0], x.shape[1])
+        # x = x.reshape(1, x.shape[0], x.shape[1])
 
-        out = self.deconv(x.transpose(3, 1, 2))
+        out = self.deconv(x.T[:, None, :])
 
-        return out.reshape(-1, self.channels, H, 2)
+        return out[:, 0, :].T
 
 
 class Discriminator(eqx.Module):
@@ -190,7 +187,6 @@ class Discriminator(eqx.Module):
             depth,
             emb_size=emb_size,
             drop_p=0.5,
-            forward_drop=0.5,
             key=k2,
             **kwargs,
         )

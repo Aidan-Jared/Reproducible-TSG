@@ -31,9 +31,15 @@ class MultiHeadedAttn(eqx.Module):
         self.attn_drop = nn.Dropout(dropout)
 
     def __call__(self, x: Array, mask: Array | None = None, *, key: PRNGKeyArray):
-        queries = rearrange(self.queries(x), "n (h d) -> h n d", h=self.num_heads)
-        keys = rearrange(self.keys(x), "n (h d) -> h n d", h=self.num_heads)
-        values = rearrange(self.values(x), "n (h d) -> h n d", h=self.num_heads)
+        queries = rearrange(
+            jax.vmap(self.queries, (0))(x), "n (h d) -> h n d", h=self.num_heads
+        )
+        keys = rearrange(
+            jax.vmap(self.keys, (0))(x), "n (h d) -> h n d", h=self.num_heads
+        )
+        values = rearrange(
+            jax.vmap(self.values, (0))(x), "n (h d) -> h n d", h=self.num_heads
+        )
         energy = jnp.einsum("hqd, hkd -> hqk", queries, keys)
 
         # fill_value = jnp.finfo(jnp.float32).min
@@ -43,11 +49,12 @@ class MultiHeadedAttn(eqx.Module):
 
         attn = jax.nn.softmax(energy / scaling, axis=-1)
 
-        attn = self.attn_drop(attn, key=key)
+        attn = self.attn_drop(attn, key=key, inference=self.inference)
 
-        out = jnp.einsum("hal, hlv -> hav", attn, values)
+        out = rearrange(jnp.einsum("hal, hlv -> hav", attn, values), "h n d -> n (h d)")
 
-        return self.projection(out)
+
+        return jax.vmap(self.projection, in_axes=(0))(out)
 
 
 class AttnBlock(eqx.Module):
@@ -71,7 +78,7 @@ class AttnBlock(eqx.Module):
 
     def __call__(self, x: Array, *, key: PRNGKeyArray, mask: Array | None):
         k1, k2 = jax.random.split(key, 2)
-        x = self.norm(x)
+        x = jax.vmap(self.norm)(x)
         x = self.attn(x, mask, key=k1)
         return self.dropout(x, key=k2)
 
@@ -97,13 +104,13 @@ class FeedForwardBlock(eqx.Module):
 
     def __call__(self, x: Array, *, key: PRNGKeyArray, mask: Array | None = None):
         k1, k2 = jax.random.split(key)
-        x = self.norm(x)
+        x = jax.vmap(self.norm)(x)
 
-        x = jax.nn.gelu(self.fc1(x))
-        x = self.dropout1(x, key=k1)
-        x = self.fc2(x)
+        x = jax.nn.gelu(jax.vmap(self.fc1)(x))
+        x = self.dropout1(x, key=k1, inference=self.inference)
+        x = jax.vmap(self.fc2)(x)
 
-        return self.dropout2(x, key=k2)
+        return self.dropout2(x, key=k2, inference=self.inference)
 
 
 class ResidualAdd(eqx.Module):
