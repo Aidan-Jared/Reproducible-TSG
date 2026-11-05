@@ -68,7 +68,7 @@ def train_TimeVAE(
     test_ds: Dataset,
     lr: float,
     epochs: int,
-    print_every: int = 100,
+    # print_every: int = 100,
     *,
     seed: int,
     key: PRNGKeyArray,
@@ -102,7 +102,7 @@ def train_TimeVAE(
 
     mgr = make_manager(kwargs["dir"], kwargs["every"], kwargs["keep"])
     state = {
-        "model": model,
+        "models": model,
         "opt": opt_state,
         "key": key,
     }
@@ -110,7 +110,7 @@ def train_TimeVAE(
     (state, start, train_it, meta) = restore(mgr, state, train_it)
 
     shard = Sharding()
-    model = shard.replicate(state["model"])
+    model = shard.replicate(state["models"])
     opt_state = shard.replicate(state["opt"])
     key = shard.replicate(state["key"])
     if not "r_wt" in meta:
