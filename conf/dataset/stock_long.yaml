@@ -1,7 +1,6 @@
 name: stock_long
 url: https://github.com/jsyoon0823/TimeGAN/raw/refs/heads/master/data/stock_data.csv
 seq_length: 128
-train_frac: 0.7
 root: ./data
 
 

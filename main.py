@@ -43,19 +43,17 @@ def main(cfg: DictConfig):
         )
         X_syn = jnp.load(syn_dir)
 
-        train_ds = Dataset(**data, train=True)
+        train_ds = Dataset(**data, split="train")
         mode["model"] = name
-
-        # valid_ds = Dataset(**data, train=False)
 
         train_fn(train_ds._data, X_syn, seed=cfg.seed, key=key, **mode)
 
     if cfg.mode.name == "train":
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
         model_cfg.update(checkpoint_cfg)
-        train_ds = Dataset(**data, train=True)
+        train_ds = Dataset(**data, split="train")
 
-        valid_ds = Dataset(**data, train=False)
+        valid_ds = Dataset(**data, split="valid")
 
         key = jax.random.PRNGKey(cfg.seed)
         subkey1, subkey2 = jax.random.split(key)

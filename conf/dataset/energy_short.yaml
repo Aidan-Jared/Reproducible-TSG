@@ -1,7 +1,6 @@
 name: energy_short
 url: https://archive.ics.uci.edu/static/public/374/appliances+energy+prediction.zip
 seq_length: 24
-train_frac: 0.7
 root: ./data
 
 

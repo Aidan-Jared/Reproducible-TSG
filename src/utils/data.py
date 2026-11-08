@@ -59,7 +59,7 @@ def _read_eeg(path: str) -> np.ndarray:
         name = next(n for n in z.namelist() if n.lower().endswith(".arff"))
         text = z.read(name).decode("utf-8")
     data, _meta = arff.loadarff(io.StringIO(text))
-    cols = [c for c in data.dtype.names if c.lower != "eyedetection"]
+    cols = [c for c in data.dtype.names if c.lower() != "eyedetection"]
     return np.stack([data[c] for c in cols], axis=1).astype(np.float32)
 
 
@@ -81,6 +81,51 @@ READERS = {
     "hapt": _read_hapt,
 }
 
+def prepare_dataset(
+    name: str,
+    root: str,
+    url: str,
+    seq_length: int,
+    train_frac: float,
+    valid_frac: float,
+) -> None:
+    """Create train, validation, and test window subsets."""
+
+    raw_path = os.path.join(root, "raw", os.path.basename(url))
+
+    series = READERS[name](raw_path)
+
+    train_end = int(len(series) * train_frac)
+    valid_end = int(len(series) * (train_frac + valid_frac))
+
+    portions = {
+        "train": series[:train_end],
+        "valid": series[train_end:valid_end],
+        "test": series[valid_end:],
+    }
+
+    """Scale everything on the training dataset."""
+    lo = portions["train"].min(axis=0)
+    hi = portions["train"].max(axis=0)
+
+    def windows(part: np.ndarray) -> np.ndarray:
+        scaled = (part - lo) / (hi - lo + 1e-7)
+        result = sliding_window_view(scaled, seq_length, axis=0)
+        return np.ascontiguousarray(result.transpose(0, 2, 1))
+
+    out_dir = os.path.join(root, "ori", name)
+    os.makedirs(out_dir, exist_ok=True)
+
+    def save(path: str, array: np.ndarray) -> None:
+        tmp = path + ".part"
+        with open(tmp, "wb") as file:
+            np.save(file, array)
+        os.replace(tmp, path)
+
+    save(os.path.join(out_dir, f"{name}_minmax.npy"), np.stack([lo, hi]))
+    for split, part in portions.items():
+        save(os.path.join(out_dir, f"{name}_{split}.npy"), windows(part))
+
 
 class Dataset(grain.sources.RandomAccessDataSource):
     def __init__(
@@ -90,8 +135,7 @@ class Dataset(grain.sources.RandomAccessDataSource):
         root: str = "./data",
         url: str | None = None,
         seq_length: int | None = None,
-        train: bool = True,
-        train_frac: float = 0.7,
+        split: str = "train"
     ):
         if name is None and data is None:
             raise ValueError("must provide dataset name or data array")
@@ -101,18 +145,17 @@ class Dataset(grain.sources.RandomAccessDataSource):
         self.url = url
         self.seq_length = seq_length
         if name is not None:
-            self.name, self.root, self.train, self.train_frac = (
-                name,
-                root,
-                train,
-                train_frac,
-            )
+            self.name = name
+            self.root = root
 
             if not os.path.isfile(self.raw_path):
                 self.download()
-            if not self._processed_exists():
-                self.preprocess()
-            self._data = jnp.load(self.train_path if train else self.valid_path)
+            paths = {
+                "train": self.train_path,
+                "valid": self.valid_path,
+                "test": self.test_path,
+            }
+            self._data = jnp.load(paths[split])
             self.lo, self.hi = jnp.load(
                 os.path.join(self.out_dir, f"{self.name}_minmax.npy")
             )
@@ -142,15 +185,16 @@ class Dataset(grain.sources.RandomAccessDataSource):
         return os.path.join(self.out_dir, f"{self.name}_valid.npy")
 
     @property
+    def test_path(self) -> str:
+        return os.path.join(self.out_dir, f"{self.name}_test.npy")
+
+    @property
     def stats_path(self) -> str:
         return os.path.join(self.out_dir, f"{self.name}_minmax.npy")
 
     @property
     def minmax(self) -> tuple[int | float, int | float]:
         return self.lo, self.hi
-
-    def _processed_exists(self) -> bool:
-        return os.path.isfile(self.train_path) and os.path.isfile(self.valid_path)
 
     def download(self):
         os.makedirs(os.path.dirname(self.raw_path), exist_ok=True)
@@ -168,34 +212,6 @@ class Dataset(grain.sources.RandomAccessDataSource):
                 f.write(chunk)
                 bar.update(len(chunk))
         os.replace(tmp, self.raw_path)
-
-    def preprocess(self):
-        if self.name not in READERS:
-            raise NotImplementedError(f"No reader for '{self.name}'")
-        series = READERS[self.name](self.raw_path)  # (T, F)
-
-        split = int(len(series) * self.train_frac)
-        train, valid = series[:split], series[split:]
-
-        lo, hi = train.min(0), train.max(0)
-        self.lo, self.hi = lo, hi
-        norm = lambda x: (x - lo) / (hi - lo + 1e-7)
-
-        def windows(x):
-            w = sliding_window_view(norm(x), self.seq_length, axis=0)
-            return np.ascontiguousarray(w.transpose(0, 2, 1))
-
-        os.makedirs(self.out_dir, exist_ok=True)
-
-        def save(path, arr):
-            tmp = path + ".part"
-            with open(tmp, "wb") as f:
-                np.save(f, arr)
-            os.replace(tmp, path)
-
-        save(self.stats_path, np.stack([lo, hi]))
-        save(self.train_path, windows(train))
-        save(self.valid_path, windows(valid))
 
 
 def dataloader(

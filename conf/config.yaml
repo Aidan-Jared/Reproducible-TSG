@@ -4,6 +4,10 @@ defaults:
   - mode:  train #evaluate, , pseudo
   - _self_
 
+split:
+  train_frac: 0.70
+  valid_frac: 0.15
+
 seed: 0
 save: data/results/${dataset.name}/${hydra:runtime.choices.model}_seed${seed}
 

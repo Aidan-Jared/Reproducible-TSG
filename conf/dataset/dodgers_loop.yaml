@@ -1,6 +1,5 @@
 name: dodgers_loop
 url: https://archive.ics.uci.edu/static/public/157/dodgers+loop+sensor.zip
 seq_length: 16
-train_frac: 0.7
 root: ./data
 

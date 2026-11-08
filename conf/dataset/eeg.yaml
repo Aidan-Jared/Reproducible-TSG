@@ -1,6 +1,5 @@
 name: eeg
 url: https://archive.ics.uci.edu/static/public/264/eeg+eye+state.zip
 seq_length: 128
-train_frac: 0.7
 root: ./data
 

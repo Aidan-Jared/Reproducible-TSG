@@ -1,7 +1,6 @@
 name: eeg
 url: https://archive.ics.uci.edu/static/public/341/smartphone+based+recognition+of+human+activities+and+postural+transitions.zip
 seq_length: 128
-train_frac: 0.7
 root: ./data
 
 
