@@ -66,11 +66,14 @@ class RNNBlock(eqx.Module):
 class TimeGAN(eqx.Module):
     recovery: RNNBlock
     generator: RNNBlock
+    supervisor: RNNBlock
 
-    def __init__(self, recovery: RNNBlock, generator: RNNBlock):
+    def __init__(self, recovery: RNNBlock, generator: RNNBlock, supervisor: RNNBlock):
         self.recovery = recovery
         self.generator = generator
+        self.supervisor = supervisor
 
     def __call__(self, x: Array, *, key: PRNGKeyArray) -> Array:
         e_hat = self.generator(x)
+        e_hat = self.supervisor(e_hat)
         return self.recovery(e_hat)

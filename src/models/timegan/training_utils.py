@@ -89,8 +89,8 @@ def emb_loss_fn(es, x):
 
 
 def sup_loss_fn(gs, x):
-    H = jax.vmap(gs[0])(x)
-    H_hat_s = jax.vmap(gs[1])(H)
+    H = jax.vmap(gs[1])(x)
+    H_hat_s = jax.vmap(gs[0])(H)
     return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
 
 
@@ -337,6 +337,6 @@ def train_TimeGAN(
         **meta,
     )
 
-    timegan = TimeGAN(rec, gen)
+    timegan = TimeGAN(rec, gen, sup)
 
     return timegan
