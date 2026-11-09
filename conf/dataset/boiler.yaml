@@ -1,0 +1,4 @@
+name: boiler
+root: ./data
+url: https://raw.githubusercontent.com/DMIRLAB-Group/SASA/main/datasets/Boiler/Boiler_%2301.csv
+seq_length: 192

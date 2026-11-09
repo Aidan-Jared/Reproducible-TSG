@@ -16,6 +16,28 @@ from tqdm import tqdm
 
 from .utils import Sharding
 
+def _read_air(path: str) -> np.ndarray:
+    with zipfile.ZipFile(path) as z:
+        name = next(n for n in z.namelist() if n.lower() == "data/airquality.csv")
+        df = pl.read_csv(io.BytesIO(z.read(name)), null_values="NULL", schema_overrides={"station_id":pl.String})
+    df = df.filter(pl.col("station_id") == "031003") // station filtering per existing repo
+    df = df.select(cs.all() - cs.by_index(0)) // remove first col per existing repo
+    return df.select(cs.numeric()).to_numpy.astype(np.float32)
+
+
+def _read_boiler(path:str) -> np.ndarray:
+    df = pl.read_csv(path)
+    excluded_names = {"Operating Time_Feed water", "Operating Status", "Operating Code"}
+    excluded_indices = {0, *range(16,23)}
+    excluded_columns = {
+        column 
+        for index, column in enumerate(df.columns)
+        if index in excluded_indices
+        or column in excluded_names
+    }
+    df = df.drop([column for column in excluded_columns if column in df.columns])
+    return df.select(cs.numeric()).to_numpy().astype(np.float32)
+
 
 def _read_dodgers(path: str) -> np.ndarray:
     with zipfile.ZipFile(path) as z:
@@ -79,6 +101,8 @@ READERS = {
     "energy_long": _read_energy,
     "eeg": _read_eeg,
     "hapt": _read_hapt,
+    "air": _read_air,
+    "boiler": _read_boiler,
 }
 
 def prepare_dataset(
