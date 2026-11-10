@@ -25,9 +25,9 @@ class MultiHeadedAttn(eqx.Module):
 
         keys = jax.random.split(key, 4)
         self.keys = nn.Linear(emb_size, emb_size, key=keys[0])
-        self.queries = nn.Linear(emb_size, emb_size, key=keys[0])
-        self.values = nn.Linear(emb_size, emb_size, key=keys[0])
-        self.projection = nn.Linear(emb_size, emb_size, key=keys[0])
+        self.queries = nn.Linear(emb_size, emb_size, key=keys[1])
+        self.values = nn.Linear(emb_size, emb_size, key=keys[2])
+        self.projection = nn.Linear(emb_size, emb_size, key=keys[3])
         self.attn_drop = nn.Dropout(dropout)
 
     def __call__(self, x: Array, mask: Array | None = None, *, key: PRNGKeyArray):
@@ -52,7 +52,6 @@ class MultiHeadedAttn(eqx.Module):
         attn = self.attn_drop(attn, key=key, inference=self.inference)
 
         out = rearrange(jnp.einsum("hal, hlv -> hav", attn, values), "h n d -> n (h d)")
-
 
         return jax.vmap(self.projection, in_axes=(0))(out)
 
@@ -106,7 +105,7 @@ class FeedForwardBlock(eqx.Module):
         k1, k2 = jax.random.split(key)
         x = jax.vmap(self.norm)(x)
 
-        x = jax.nn.gelu(jax.vmap(self.fc1)(x))
+        x = jax.nn.gelu(jax.vmap(self.fc1)(x), approximate=False)
         x = self.dropout1(x, key=k1, inference=self.inference)
         x = jax.vmap(self.fc2)(x)
 
