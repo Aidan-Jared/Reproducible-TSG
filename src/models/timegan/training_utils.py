@@ -89,7 +89,11 @@ def emb_loss_fn(es, x):
 
 
 def sup_loss_fn(gs, x):
-    H = jax.vmap(gs[1])(x)
+    H = jax.vmap(
+        gs[1]
+    )(
+        x
+    )  # supervisor loss needs to be calculated on the real latent space predictions not the generator output?
     H_hat_s = jax.vmap(gs[0])(H)
     return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
 
@@ -211,15 +215,15 @@ def train_TimeGAN(
     it = iter(train)
 
     opt = adam(lr)
-    gs, es = (gen, sup), (emb, rec)
+    gs, er, es = (gen, sup), (emb, rec), (emb, sup)
 
     mgr = make_manager(kwargs["dir"], kwargs["every"], kwargs["keep"])
 
     state = {
         "models": (emb, rec, sup, gen, disc),
         "opt": (
-            init(opt, es),  # sE0
-            init(opt, gs),  # sGs
+            init(opt, er),  # sR
+            init(opt, es),  # eS
             init(opt, gs),  # sG
             init(opt, es),  # sE
             init(opt, disc),  # sD
@@ -227,7 +231,9 @@ def train_TimeGAN(
         "key": key,
     }
 
-    (state, start, it, meta) = restore(mgr, state, it)
+    (state, start, it, meta) = restore(
+        mgr, state, it
+    )  # checkpoint logic needs to be rewritten
 
     shard = Sharding()
 
@@ -236,7 +242,7 @@ def train_TimeGAN(
     key = shard.replicate(state["key"])
 
     emb, rec, sup, gen, disc = models
-    sE0, sGs, sG, sE, sD = opt_state
+    sR, eS, sG, sE, sD = opt_state
 
     # ---- 1. embedder + recovery ----
     if not ("stage" in meta) or meta["stage"] == "embedder":
@@ -247,12 +253,12 @@ def train_TimeGAN(
         )
         step_fn = make_step(emb_loss_fn, opt, shard)
         for i in pbar:
-            es, sE0, loss = step_fn(es, sE0, next(it))
+            es, sR, loss = step_fn(es, sR, next(it))
             save(
                 mgr,
                 i + 1,
                 (es[0], es[1], sup, gen, disc),  # ty: ignore[invalid-argument-type]
-                (sE0, sGs, sG, sE, sD),
+                (sR, eS, sG, sE, sD),
                 key,
                 it,
                 **meta,
@@ -265,18 +271,18 @@ def train_TimeGAN(
 
     # ---- 2. supervisor only ----
     if meta["stage"] == "supervisor":
-        gs = (gen, sup)
+        es = (emb, sup)
         step_fn = make_step(sup_loss_fn, opt, shard)
         pbar = tqdm(
             range(start, iterations), total=iterations - start, desc="supervisor"
         )
         for i in pbar:
-            gs, sGs, loss = step_fn(gs, sGs, next(it))
+            es, eS, loss = step_fn(es, eS, next(it))
             save(
                 mgr,
                 i + 1,
-                (emb, rec, gs[1], gs[0], disc),  # ty: ignore[invalid-argument-type]
-                (sE0, sGs, sG, sE, sD),
+                (es[0], rec, es[1], gen, disc),  # ty: ignore[invalid-argument-type]
+                (sR, eS, sG, sE, sD),
                 key,
                 it,
                 **meta,
@@ -317,7 +323,7 @@ def train_TimeGAN(
                 mgr,
                 i + 1,
                 (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
-                (sE0, sGs, sG, sE, sD),
+                (sR, eS, sG, sE, sD),
                 key,
                 it,
                 **meta,
@@ -331,7 +337,7 @@ def train_TimeGAN(
         mgr,
         iterations,
         (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
-        (sE0, sGs, sG, sE, sD),
+        (sR, eS, sG, sE, sD),
         key,
         it,
         **meta,
