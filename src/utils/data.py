@@ -16,24 +16,30 @@ from tqdm import tqdm
 
 from .utils import Sharding
 
+
 def _read_air(path: str) -> np.ndarray:
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.lower() == "data/airquality.csv")
-        df = pl.read_csv(io.BytesIO(z.read(name)), null_values="NULL", schema_overrides={"station_id":pl.String})
-    df = df.filter(pl.col("station_id") == "031003") // station filtering per existing repo
-    df = df.select(cs.all() - cs.by_index(0)) // remove first col per existing repo
-    return df.select(cs.numeric()).to_numpy.astype(np.float32)
+        df = pl.read_csv(
+            io.BytesIO(z.read(name)),
+            null_values="NULL",
+            schema_overrides={"station_id": pl.String},
+        )
+    df = df.filter(
+        pl.col("station_id") == "031003"
+    )  # station filtering per existing repo
+    df = df.select(cs.all() - cs.by_index(0))  # remove first col per existing repo
+    return df.select(cs.numeric()).to_numpy().astype(np.float32)
 
 
-def _read_boiler(path:str) -> np.ndarray:
+def _read_boiler(path: str) -> np.ndarray:
     df = pl.read_csv(path)
     excluded_names = {"Operating Time_Feed water", "Operating Status", "Operating Code"}
-    excluded_indices = {0, *range(16,23)}
+    excluded_indices = {0, *range(16, 23)}
     excluded_columns = {
-        column 
+        column
         for index, column in enumerate(df.columns)
-        if index in excluded_indices
-        or column in excluded_names
+        if index in excluded_indices or column in excluded_names
     }
     df = df.drop([column for column in excluded_columns if column in df.columns])
     return df.select(cs.numeric()).to_numpy().astype(np.float32)
@@ -105,6 +111,7 @@ READERS = {
     "boiler": _read_boiler,
 }
 
+
 def prepare_dataset(
     name: str,
     root: str,
@@ -159,7 +166,7 @@ class Dataset(grain.sources.RandomAccessDataSource):
         root: str = "./data",
         url: str | None = None,
         seq_length: int | None = None,
-        split: str = "train"
+        split: str = "train",
     ):
         if name is None and data is None:
             raise ValueError("must provide dataset name or data array")
@@ -217,7 +224,7 @@ class Dataset(grain.sources.RandomAccessDataSource):
         return os.path.join(self.out_dir, f"{self.name}_minmax.npy")
 
     @property
-    def minmax(self) -> tuple[int | float, int | float]:
+    def minmax(self) -> tuple[int | float | np.ndarray, int | float | np.ndarray]:
         return self.lo, self.hi
 
     def download(self):
