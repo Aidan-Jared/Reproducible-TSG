@@ -86,6 +86,8 @@ def train_TimeVAE(
     )
     # model = eqx.nn.inference_mode(model, False)
 
+    steps_per_epoch = train_ds._data.shape[0] // kwargs["batch_size"]
+
     train = dataloader(train_ds, batch_size=kwargs["batch_size"], seed=seed)
     test = dataloader(test_ds, batch_size=kwargs["batch_size"], seed=seed)
     train_it = iter(train)
@@ -93,8 +95,7 @@ def train_TimeVAE(
     optim = chain(
         adam(lr, b1=0.9, b2=0.999, eps=1e-7),
         contrib.reduce_on_plateau(
-            patience=30,
-            factor=0.5,
+            patience=30, factor=0.5, accumulation_size=steps_per_epoch
         ),
     )
 
@@ -121,8 +122,7 @@ def train_TimeVAE(
         pbar = tqdm(range(start, epochs), total=epochs - start, desc="embedding")
         for step in pbar:
             train_loss = []
-            if step != start:
-                train_it = iter(train)
+            train_it = iter(train)
             while True:
                 try:
                     x = next(train_it)
@@ -131,10 +131,10 @@ def train_TimeVAE(
                         model, x, optim, opt_state, subkey, r_wt
                     )
                     train_loss.append(loss)
-                    save(mgr, step + 1, model, opt_state, key, train_it, **meta)
 
                 except StopIteration:
                     break
+            save(mgr, step + 1, model, opt_state, key, train_it, **meta)
             test_loss = []
             for x_test in test:
                 key, *keys = jax.random.split(key, x_test.shape[0] + 1)
@@ -148,6 +148,6 @@ def train_TimeVAE(
                 }
             )
     meta["done"] = True
-    save(mgr, step + 1, model, opt_state, key, train_it, **meta)
-    model = eqx.nn.inference_mode(model, True)
+    save(mgr, epochs, model, opt_state, key, train_it, **meta)
+    model = eqx.nn.inference_mode(model.decoder, True)
     return model
