@@ -47,10 +47,7 @@ def data_prep(
     train = jnp.stack((train_X, train_X_syn), axis=1)
 
     train_dataloader = dataloader(
-        train,
-        num_epochs=None,
-        batch_size=batch_size,
-        seed=seed,
+        train, num_epochs=None, batch_size=batch_size, seed=seed, repeat=True
     )
     return train_dataloader, (test_X, test_X_syn)
 
@@ -71,9 +68,9 @@ def pred_loss(y: Array, pred: Array):
     return jnp.abs(y - pred).mean()
 
 
-def pred_step(model: RNNEval, input: Array):
-    _, output = jax.vmap(model, in_axes=(0))(input[0])
-    return pred_loss(input[1], output)
+def pred_step(model, input):
+    out = jax.vmap(model.sequence)(input[..., :-1, :-1])  # (B, T-1, 1)
+    return pred_loss(input[..., 1:, -1:], out)
 
 
 @eqx.filter_jit
@@ -120,16 +117,22 @@ def train_discriminator(
         model, opt_state, loss = train_step(
             model, batch, optim, opt_state, discrim_step
         )
-        if (step + 1) % 100:
+        if (step + 1) % 100 == 0:
             pbar.set_postfix({"loss": float(loss)})
 
-    test_data = jnp.stack((test_X, test_X_syn), axis=0)
-
-    _, pred = jax.vmap(jax.vmap(model, in_axes=(0)), in_axes=(0))(test_data)
-    pred = jnp.concatenate((pred[0], pred[1]))
-    label = jnp.concatenate((jnp.ones((pred[0].shape[0])), jnp.zeros(pred[1].shape[0])))
-
-    acc = jnp.mean((pred > 0.5) == label)
+    n_r, n_f = test_X.shape[0], test_X_syn.shape[0]
+    _, p_r = jnp.concatenate(
+        [jax.vmap(model)(test_X[i : i + 1024])[1] for i in range(0, len(test_X), 1024)]
+    )  # (n_r, 1), sigmoid output
+    _, p_f = jnp.concatenate(
+        [
+            jax.vmap(model)(test_X[i : i + 1024])[1]
+            for i in range(0, len(test_X_syn), 1024)
+        ]
+    )  # (n_f, 1)
+    p = jnp.concatenate([p_r, p_f])[:, 0]  # (n_r + n_f,)
+    label = jnp.concatenate([jnp.ones(n_r), jnp.zeros(n_f)])
+    acc = jnp.mean((p > 0.5) == label)
     return jnp.abs(0.5 - acc)
 
 
@@ -152,13 +155,15 @@ def train_predictor(
 
     opt_state = optim.init(eqx.filter(model, eqx.is_array))
 
-    dim = X_syn.shape[-1]
-    train_X = X_syn[:, :-1, : dim - 1]
-    train_y = X_syn[:, 1:, dim - 1 :]
+    # dim = X_syn.shape[-1]
+    # train_X = X_syn[:, :-1, : dim - 1]
+    # train_y = X_syn[:, 1:, dim - 1 :]
 
-    train = jnp.stack((train_X, train_y), axis=0)
+    # train = jnp.concatenate((train_X, train_y), axis=-1)
 
-    train_loader = dataloader(train, num_epochs=None, batch_size=batch_size, seed=seed)
+    train_loader = dataloader(
+        X_syn, num_epochs=None, batch_size=batch_size, seed=seed, repeat=True
+    )
 
     pbar = tqdm(zip(range(iterations), train_loader), total=iterations)
 
@@ -169,8 +174,10 @@ def train_predictor(
 
     idx = jax.random.permutation(key, X.shape[0])
     X = X[idx]
+    dim = X_syn.shape[-1]
     test_X = X[:, :-1, : dim - 1]
     test_y = X[:, 1:, dim - 1 :]
-
-    _, pred = jax.vmap(model, in_axes=(0))(test_X)
+    pred = jnp.concatenate(
+        [jax.vmap(model)(test_X[i : i + 1024])[1] for i in range(0, len(test_X), 1024)]
+    )
     return jnp.mean(jax.vmap(pred_loss, in_axes=(0, 0))(test_y, pred))

@@ -3,6 +3,8 @@ import logging
 import os
 from time import time
 
+import jax.numpy as jnp
+
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 logging.getLogger("orbax").setLevel(logging.WARNING)
 logging.getLogger("jax").setLevel(logging.WARNING)
@@ -89,7 +91,7 @@ def main(cfg: DictConfig):
 
         os.makedirs("/".join(cfg.save.split("/")[:-1]), exist_ok=True)
 
-        with open(cfg.save + "_time.json", "a") as f:
+        with open(cfg.save + "_metrics.json", "w") as f:
             json.dump(time_data, f)
 
     if cfg.mode.name == "evaluate":
@@ -107,6 +109,11 @@ def main(cfg: DictConfig):
         results = evaluate(
             X, X_syn, cfg.mode.metrics, seed=cfg.seed, runs=cfg.mode.runs
         )
+
+        with open(cfg.save + "_metrics.json", "r") as f:
+            times = json.load(f)
+        results.update(times)
+
         with open(cfg.save + "_metrics.json", "w") as f:
             json.dump(results, f)
 

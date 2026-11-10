@@ -120,8 +120,8 @@ def _rnn_eval(
         seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
         model = RNNEval(
-            in_channels=X.shape[2],
-            hidden_size=X.shape[2] // 2,
+            in_channels=X.shape[2] - 1 if score_fn.__name__ == "train_predictor" else X.shape[2],
+            hidden_size=(X.shape[2] - 1) // 2 if score_fn.__name__ == "train_predictor" else X.shape[2] // 2,
             out_size=1,
             cell_type=cell_type,
             key=subkey1,
@@ -265,7 +265,7 @@ def ts2vec_metrics(
         Delta_precision_betas = jnp.array(Delta_precision_betas)
         authenticities = jnp.array(authenticities)
 
-        results["alphas"] = alphas.tolist
+        results["alphas"] = alphas.tolist()
         results["alpha_p_c"] = alpha_p_cs.mean(0).tolist()
         results["alpha_p_c_std"] = alpha_p_cs.std(0).tolist()
         results["beta_c_c"] = beta_c_cs.mean(0).tolist()

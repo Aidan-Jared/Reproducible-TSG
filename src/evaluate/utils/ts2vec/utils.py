@@ -199,6 +199,7 @@ def train_TS2Vec(
             num_epochs=None,
             batch_size=bs,
             seed=seed,
+            repeat=True
         )
     )
 
