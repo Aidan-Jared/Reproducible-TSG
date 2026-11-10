@@ -109,6 +109,7 @@ class Generator(eqx.Module):
     seq_len: int = eqx.field(static=True)
     patch_size: int = eqx.field(static=True)
     embeded_dim: int = eqx.field(static=True)
+    latent_dim: int = eqx.field(static=True)
     channels: int = eqx.field(static=True)
     l1: nn.Linear
     pos_emb: Array
@@ -134,6 +135,7 @@ class Generator(eqx.Module):
         self.seq_len = seq_len
         self.patch_size = patch_size
         self.embeded_dim = embeded_dim
+        self.latent_dim = latent_dim
         self.channels = channels
         self.l1 = nn.Linear(latent_dim, seq_len * embeded_dim, key=k1)
         self.pos_emb = jnp.zeros((seq_len, embeded_dim), jnp.float32)
@@ -147,6 +149,9 @@ class Generator(eqx.Module):
         )
 
         self.deconv = nn.Conv2d(embeded_dim, channels, 1, 1, 0, key=k3)
+
+    def noise(self, key: PRNGKeyArray, n: int):
+        return jax.random.normal(key, (n, self.latent_dim))
 
     def __call__(self, x: Array, *, key: PRNGKeyArray):
         x = self.l1(x).reshape(self.seq_len, self.embeded_dim)

@@ -61,8 +61,8 @@ def main(cfg: DictConfig):
 
         name = model_cfg.pop("name")
 
-        devices = " ".join(str(d) for d in jax.devices())
-        print(f"training {name} on{devices}")
+        # devices = " ".join(str(d) for d in jax.devices())
+        print(f"training {name}")
 
         start = time()
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)

@@ -4,12 +4,16 @@ import sys
 sys.path.insert(0, os.getcwd())
 
 from .pseudo import run_generators
-from .timegan import train_TimeGAN
-from .timevae import train_TimeVAE
+from .timegan import TimeGAN, train_TimeGAN
+from .timevae import TimeVAE, train_TimeVAE
+from .ttsgan import Generator as TTSGAN
 from .ttsgan import train_TTSGAN
 from .utils import make_manager, restore, save
 
 __all__ = [
+    "TTSGAN",
+    "TimeGAN",
+    "TimeVAE",
     "make_manager",
     "restore",
     "run_generators",

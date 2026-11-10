@@ -9,6 +9,7 @@ class RNNBlock(eqx.Module):
     out: eqx.nn.Linear
     cell_type: str = eqx.field(static=True)
     hidden_size: int = eqx.field(static=True)
+    in_channels: int = eqx.field(static=True)
     activation: bool = eqx.field(static=True)
 
     def __init__(
@@ -39,6 +40,7 @@ class RNNBlock(eqx.Module):
         self.cell_type = cell_type
         self.hidden_size = hidden_size
         self.activation = activation
+        self.in_channels = in_channels
 
     def _init_state(self):
         h = jnp.zeros(self.hidden_size, dtype=jnp.float32)
@@ -68,10 +70,24 @@ class TimeGAN(eqx.Module):
     generator: RNNBlock
     supervisor: RNNBlock
 
-    def __init__(self, recovery: RNNBlock, generator: RNNBlock, supervisor: RNNBlock):
+    in_channels: int = eqx.field(static=True)
+    seq_len: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        recovery: RNNBlock,
+        generator: RNNBlock,
+        supervisor: RNNBlock,
+        seq_len: int,
+    ):
         self.recovery = recovery
         self.generator = generator
         self.supervisor = supervisor
+        self.in_channels = generator.in_channels
+        self.seq_len = seq_len
+
+    def noise(self, key: PRNGKeyArray, n: int):
+        return jax.random.uniform(key, (n, self.seq_len, self.in_channels))
 
     def __call__(self, x: Array, *, key: PRNGKeyArray) -> Array:
         e_hat = self.generator(x)

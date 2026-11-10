@@ -88,13 +88,9 @@ def emb_loss_fn(es, x):
     return emb_loss1(x, X_tilde)
 
 
-def sup_loss_fn(gs, x):
-    H = jax.vmap(
-        gs[1]
-    )(
-        x
-    )  # supervisor loss needs to be calculated on the real latent space predictions not the generator output?
-    H_hat_s = jax.vmap(gs[0])(H)
+def sup_loss_fn(sup, emb, x):
+    H = jax.vmap(emb)(x)
+    H_hat_s = jax.vmap(sup)(H)
     return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
 
 
@@ -111,8 +107,8 @@ def g_loss_fn(gs, rest, x, z, gamma=1):
     )
 
 
-def e_loss_fn(es, sup, x):
-    emb, rec = es
+def e_loss_fn(er, sup, x):
+    emb, rec = er
     H = jax.vmap(emb)(x)
     X_tilde = jax.vmap(rec)(H)
     H_hat_s = jax.vmap(sup)(H)
@@ -131,21 +127,60 @@ def d_loss_fn(disc, rest, x, z, gamma=1):
 
 
 def make_step(loss_fn, optim, shard):
-    @eqx.filter_jit
-    def step(trainable, opt_state, *args):
-        loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable, *args)
-        updates, opt_state = optim.update(
-            grads, opt_state, eqx.filter(trainable, eqx.is_inexact_array)
-        )
-        trainable = eqx.apply_updates(trainable, updates)
-        trainable, opt_state = shard.replicate((trainable, opt_state))
-        return trainable, opt_state, loss
+    return eqx.filter_jit(
+        lambda t, s, *a: apply_update(loss_fn, optim, shard, t, s, *a)
+    )
 
-    return step
+
+def make_joint_step(opt, shard):
+    @eqx.filter_jit
+    def joint(models, opt_states, d_l, xs, key):
+        emb, rec, sup, gen, disc = models
+        sR0, sS, sG, sR, sD = opt_states
+
+        for j in range(2):
+            key, k = jax.random.split(key)
+            z = jax.random.uniform(k, xs[j].shape)
+            (gen, sup), sG, g_l = apply_update(
+                g_loss_fn, opt, shard, (gen, sup), sG, (emb, rec, disc), xs[j], z
+            )
+            (emb, rec), sR, e_l = apply_update(
+                e_loss_fn, opt, shard, (emb, rec), sR, sup, xs[j]
+            )
+
+        key, k = jax.random.split(key)
+        x = xs[2]
+        z = jax.random.uniform(k, x.shape)
+        dm = (emb, gen, sup)
+
+        def update(args):
+            disc, sD = args
+            return apply_update(d_loss_fn, opt, shard, disc, sD, dm, x, z)
+
+        def skip(args):
+            disc, sD = args
+            return disc, sD, d_l
+
+        disc, sD, d_l = jax.lax.cond(
+            d_loss_fn(disc, dm, x, z) > 0.15, update, skip, (disc, sD)
+        )
+        return (emb, rec, sup, gen, disc), (sR0, sS, sG, sR, sD), (g_l, e_l, d_l)
+
+    return joint
 
 
 def init(optim, tree):
     return optim.init(eqx.filter(tree, eqx.is_inexact_array))
+
+
+def apply_update(loss_fn, optim, shard, trainable, opt_state, *args):
+    loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable, *args)
+    updates, opt_state = optim.update(
+        grads, opt_state, eqx.filter(trainable, eqx.is_inexact_array)
+    )
+    trainable = eqx.apply_updates(trainable, updates)
+    trainable, opt_state = shard.replicate((trainable, opt_state))
+    return trainable, opt_state, loss
 
 
 def train_TimeGAN(
@@ -222,10 +257,10 @@ def train_TimeGAN(
     state = {
         "models": (emb, rec, sup, gen, disc),
         "opt": (
-            init(opt, er),  # sR
-            init(opt, es),  # eS
+            init(opt, er),  # sR0
+            init(opt, sup),  # sS
             init(opt, gs),  # sG
-            init(opt, es),  # sE
+            init(opt, er),  # sR
             init(opt, disc),  # sD
         ),
         "key": key,
@@ -242,7 +277,7 @@ def train_TimeGAN(
     key = shard.replicate(state["key"])
 
     emb, rec, sup, gen, disc = models
-    sR, eS, sG, sE, sD = opt_state
+    sR0, sS, sG, sR, sD = opt_state
 
     # ---- 1. embedder + recovery ----
     if not ("stage" in meta) or meta["stage"] == "embedder":
@@ -253,96 +288,87 @@ def train_TimeGAN(
         )
         step_fn = make_step(emb_loss_fn, opt, shard)
         for i in pbar:
-            es, sR, loss = step_fn(es, sR, next(it))
-            save(
-                mgr,
-                i + 1,
-                (es[0], es[1], sup, gen, disc),  # ty: ignore[invalid-argument-type]
-                (sR, eS, sG, sE, sD),
-                key,
-                it,
-                **meta,
-            )
+            es, sR0, loss = step_fn(es, sR0, next(it))
             if (i + 1) % print_every == 0:
+                save(
+                    mgr,
+                    i + 1,
+                    (es[0], es[1], sup, gen, disc),  # ty: ignore[invalid-argument-type]
+                    (sR0, sS, sG, sR, sD),
+                    key,
+                    it,
+                    **meta,
+                )
                 pbar.set_postfix(e_loss=float(loss))
         emb, rec = es
         meta["stage"] = "supervisor"
-        start = 0
+        start = iterations
 
     # ---- 2. supervisor only ----
     if meta["stage"] == "supervisor":
-        es = (emb, sup)
         step_fn = make_step(sup_loss_fn, opt, shard)
         pbar = tqdm(
-            range(start, iterations), total=iterations - start, desc="supervisor"
+            range(start, 2 * iterations),
+            total=2 * iterations - start,
+            desc="supervisor",
         )
         for i in pbar:
-            es, eS, loss = step_fn(es, eS, next(it))
-            save(
-                mgr,
-                i + 1,
-                (es[0], rec, es[1], gen, disc),  # ty: ignore[invalid-argument-type]
-                (sR, eS, sG, sE, sD),
-                key,
-                it,
-                **meta,
-            )
+            sup, sS, loss = step_fn(sup, sS, emb, next(it))
             if (i + 1) % print_every == 0:
+                save(
+                    mgr,
+                    i + 1,
+                    (es[0], rec, es[1], gen, disc),  # ty: ignore[invalid-argument-type]
+                    (sR0, sS, sG, sR, sD),
+                    key,
+                    it,
+                    **meta,
+                )
                 pbar.set_postfix(s_loss=float(jnp.sqrt(loss)))
         meta["stage"] = "joint"
-        start = 0
-        gen, sup = gs
+        start = 2 * iterations
 
     # ---- 3. joint ----
-    if meta["stage"] == "joint" and start < iterations:
-        g_step = make_step(g_loss_fn, opt, shard)
-        e_step = make_step(e_loss_fn, opt, shard)
-        d_step = make_step(d_loss_fn, opt, shard)
-        d_eval = eqx.filter_jit(d_loss_fn)
-
-        gs, es = (gen, sup), (emb, rec)
-
-        d_l = jnp.nan
-        pbar = tqdm(range(start, iterations), total=iterations - start, desc="joint")
+    if meta["stage"] == "joint" and start < 3 * iterations:
+        # g_step = make_step(g_loss_fn, opt, shard)
+        # e_step = make_step(e_loss_fn, opt, shard)
+        # d_step = make_step(d_loss_fn, opt, shard)
+        # d_eval = eqx.filter_jit(d_loss_fn)
+        joint = make_joint_step(opt, shard)
+        d_l = jnp.array(jnp.nan, dtype=jnp.float32)
+        pbar = tqdm(
+            range(start, 3 * iterations), total=3 * iterations - start, desc="joint"
+        )
         for i in pbar:
-            for _ in range(2):
-                x = next(it)
-                key, k = jax.random.split(key)
-                z = jax.random.uniform(k, x.shape)
-                gs, sG, g_l = g_step(gs, sG, (emb, rec, disc), x, z)
-                gen, sup = gs
-                es, sE, e_l = e_step(es, sE, sup, x)
-                emb, rec = es
-
-            x = next(it)
             key, k = jax.random.split(key)
-            z = jax.random.uniform(k, x.shape)
-            if d_eval(disc, (emb, gen, sup), x, z) > 0.15:
-                disc, sD, d_l = d_step(disc, sD, (emb, gen, sup), x, z)
-            save(
-                mgr,
-                i + 1,
-                (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
-                (sR, eS, sG, sE, sD),
-                key,
-                it,
-                **meta,
+            xs = tuple(next(it) for _ in range(3))
+            (emb, rec, sup, gen, disc), (sR0, sS, sG, sR, sD), (g_l, e_l, d_l) = joint(
+                (emb, rec, sup, gen, disc), (sR0, sS, sG, sR, sD), d_l, xs, k
             )
 
             if (i + 1) % print_every == 0:
+                save(
+                    mgr,
+                    i + 1,
+                    (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
+                    (sR0, sS, sG, sR, sD),
+                    key,
+                    it,
+                    **meta,
+                )
                 pbar.set_postfix(g=float(g_l), e=float(e_l), d=float(d_l))
 
     meta["done"] = True
     save(
         mgr,
-        iterations,
+        3 * iterations,
         (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
-        (sR, eS, sG, sE, sD),
+        (sR0, sS, sG, sR, sD),
         key,
         it,
         **meta,
     )
 
-    timegan = TimeGAN(rec, gen, sup)
+    timegan = TimeGAN(rec, gen, sup, train_ds._data.shape[1])
 
     return timegan
