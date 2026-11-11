@@ -30,7 +30,7 @@ def main(cfg: DictConfig):
     if cfg.mode.name == "pseudo":
         mode = OmegaConf.to_container(cfg.mode, resolve=True)
         assert isinstance(mode, dict)
-        key = jax.random.PRNGKey(cfg.seed)
+        # key = jax.random.PRNGKey(cfg.seed)
         train_fn = get_method(mode.pop("_target_"))
 
         name = model_cfg.pop("name")
@@ -46,9 +46,11 @@ def main(cfg: DictConfig):
         X_syn = jnp.load(syn_dir)
 
         train_ds = Dataset(**data, split="train")
-        mode["model"] = name
+        mode["seed"] = cfg.seed
+        mode["model"] = cfg.model.name
+        mode["save"] = cfg.save
 
-        train_fn(train_ds._data, X_syn, seed=cfg.seed, key=key, **mode)
+        train_fn(train_ds._data, X_syn, **mode)
 
     if cfg.mode.name == "train":
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
@@ -106,9 +108,7 @@ def main(cfg: DictConfig):
             f"{cfg.model.name}_{cfg.seed}.npy",
         )
         X_syn = jnp.load(syn_dir)
-        results = evaluate(
-            X, X_syn, seed=cfg.seed,**cfg.mode
-        )
+        results = evaluate(X, X_syn, seed=cfg.seed, **cfg.mode)
 
         with open(cfg.save + "_metrics.json", "r") as f:
             times = json.load(f)

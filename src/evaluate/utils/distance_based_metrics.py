@@ -22,7 +22,7 @@ def ed(X: Array, X_syn: Array) -> Array:
 
     distance_eu = jnp.array(distance_eu)
 
-    return distance_eu.mean().item()
+    return distance_eu.mean()
 
 
 def _ts_features(x: Array):
@@ -45,7 +45,7 @@ def acs(X: Array, X_syn: Array):
     F = jax.vmap(_ts_features, in_axes=(0))(jnp.stack((X, X_syn), axis=0))
     return jnp.mean(
         F[0] @ F[1].T / (jnp.linalg.norm(F[0]) * jnp.linalg.norm(F[1]))
-    ).item()
+    )
 
 
 def dtw(X, X_syn):
@@ -76,4 +76,4 @@ def dtw(X, X_syn):
         return jnp.sqrt(last[-1])
 
     distance_dtw = jax.vmap(_dtw, in_axes=(0, 0))(X, X_syn)
-    return distance_dtw.mean().item()
+    return distance_dtw.mean()

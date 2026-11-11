@@ -1,10 +1,9 @@
-import re
-
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jaxwavelets as wt
 from jaxtyping import Array, PRNGKeyArray
+from joblib import Parallel, delayed
 from statsmodels.tsa.seasonal import STL
 
 
@@ -15,12 +14,12 @@ def just_copy_shuffle(X: Array, k: float, replace: bool = False, *, key: PRNGKey
 
     """
     if k == 1.0:
-        idx = jr.choice(key, X.shape[0], replace=replace)
+        idx = jr.choice(key, X.shape[0], shape=(X.shape[0],), replace=replace)
         return X[idx]
     if k == 0.0:
         return X
 
-    subset = int(X.shape[0] * k)
+    subset = jnp.ceil(X.shape[0] * k).astype(jnp.int32)
     shuffle = X[:subset]
     unchanged = X[subset:]
     idx = jr.choice(key, subset, shape=(shuffle.shape[0],), replace=replace)
@@ -164,7 +163,7 @@ def misalignment(X: Array, k: float, *, key: PRNGKeyArray):
     assert X.ndim > 1
 
     batch, length, channels = X.shape
-    max_shift = int(k * (length - 1))
+    max_shift = jnp.round(k * (length - 1)).astype(jnp.int32)
     if max_shift < 1:
         return X
 
@@ -195,7 +194,7 @@ def moving_average(X: Array, k: float, *, key: PRNGKeyArray):
     l = X.shape[2]
     a = 1 / 30 if l >= 30 else 1.0
 
-    win_size = int(a * l * k + 1)
+    win_size = jnp.round(a * l * k + 1).astype(jnp.int32)
 
     win_size = min(win_size, l)
 
@@ -218,24 +217,25 @@ def salt_pepper(X: Array, k: float, *, key: PRNGKeyArray):
     return X
 
 
-def stl(X: Array, k: float, *, key: PRNGKeyArray):
-    batch, _, channels = X.shape
+def _stl_one(x, period):
+    r = STL(x, period=period).fit()
+    return r.trend, r.seasonal, r.resid
 
-    t = jnp.zeros_like(X)
-    s = jnp.zeros_like(X)
-    r = jnp.zeros_like(X)
-    for b in range(batch):
-        for c in range(channels):
-            stl = STL(X[b, :, c], period=12)
 
-            res = stl.fit()
+def stl_decompose(X: Array, period=12, n_jobs=-1):
+    N, T, F = X.shape
+    out = Parallel(n_jobs=n_jobs)(
+        delayed(_stl_one)(X[b, :, c], period) for b in range(N) for c in range(F)
+    )
+    t, s, r = (
+        jnp.stack([o[i] for o in out]).reshape(N, F, T).transpose(0, 2, 1)
+        for i in range(3)
+    )
+    return t, s, r
 
-            t = t.at[b, :, c].set(res.trend)
-            r = r.at[b, :, c].set(res.resid)
-            s = s.at[b, :, c].set(res.seasonal)
 
-    u = jr.uniform(key, (3,), minval=-1, maxval=1) * k + 1
-
+def stl_recombine(t, s, r, k, *, key):
+    u = jax.random.uniform(key, (3,), minval=-1, maxval=1) * k + 1
     return u[0] * s + u[1] * t + u[2] * r
 
 

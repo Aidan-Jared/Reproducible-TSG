@@ -85,30 +85,30 @@ def evaluate(
     # feature-based
     if "MDD" in metrics:
         print("caluculating mdd")
-        results["MDD"] = mdd(X, X_syn, n_bins=50)
+        results["MDD"] = mdd(X, X_syn, n_bins=50).item()
     if "ACD" in metrics:
         print("caluculating acd")
-        results["ACD"] = acd(X, X_syn, max_lag=64)
+        results["ACD"] = acd(X, X_syn, max_lag=64).item()
     if "SD" in metrics:
         print("caluculating sd")
-        results["SD"] = sd(X, X_syn)
+        results["SD"] = sd(X, X_syn).item()
     if "KD" in metrics:
         print("caluculating kd")
-        results["KD"] = kd(X, X_syn)
+        results["KD"] = kd(X, X_syn).item()
     if "autocorrelation" in metrics:
         print("caluculating autocorrelation")
-        results["autocorrelation"] = autocorrelation(X, X_syn, max_lag=4)
+        results["autocorrelation"] = autocorrelation(X, X_syn, max_lag=4).item()
 
     # distance-based measures
     if "ED" in metrics:
         print("calculating ed")
-        results["ED"] = ed(X, X_syn)
+        results["ED"] = ed(X, X_syn).item()
     if "DTW" in metrics:
         print("calculating dtw")
-        results["DTW"] = dtw(X, X_syn)
+        results["DTW"] = dtw(X, X_syn).item()
     if "acs" in metrics:
         print("calculating acs")
-        results["acs"] = acs(X, X_syn)
+        results["acs"] = acs(X, X_syn).item()
 
     # plots
     if "tsne" in metrics:

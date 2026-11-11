@@ -24,7 +24,7 @@ def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
     real_ac = _auto(X)
     syn_ac = _auto(X_syn)
 
-    return jnp.mean((real_ac - syn_ac) ** 2).item()
+    return jnp.mean((real_ac - syn_ac) ** 2)
 
 
 def _histoLoss(
@@ -74,7 +74,7 @@ def _histoLoss(
 
 
 def mdd(X: Array, X_syn: Array, n_bins: int = 50) -> Array:
-    return _histoLoss(X[:, 1:, :], X_syn[:, 1:, :], n_bins=n_bins).item()
+    return _histoLoss(X[:, 1:, :], X_syn[:, 1:, :], n_bins=n_bins)
 
 
 def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
@@ -98,16 +98,16 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
     acf_real = _acf(X, max_lag)
     acf_syn = _acf(X_syn, max_lag)
 
-    return jnp.mean(acf_syn - acf_real).item()
+    return jnp.mean(acf_syn - acf_real)
 
 
-def sd(X, X_syn) -> float:
+def sd(X, X_syn) -> Array:
     skew_real = _skew(X)
     skew_syn = _skew(X_syn)
-    return jnp.mean(skew_syn - skew_real).item()
+    return jnp.mean(skew_syn - skew_real)
 
 
-def kd(X: Array, X_syn: Array) -> float:
+def kd(X: Array, X_syn: Array) -> Array:
     kur_real = _kur(X)
     kur_syn = _kur(X_syn)
-    return jnp.mean(kur_syn - kur_real).item()
+    return jnp.mean(kur_syn - kur_real)

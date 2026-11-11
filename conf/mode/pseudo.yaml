@@ -2,3 +2,4 @@ _target_: src.models.run_generators
 name: pseudo
 steps: 5
 dir: data/syn/${dataset.name}/${hydra:runtime.choices.mode}
+eval: True

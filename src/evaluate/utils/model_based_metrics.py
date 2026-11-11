@@ -156,7 +156,7 @@ def rnn_models(
     batch_size: int = 128,
     *,
     key: PRNGKeyArray,
-):
+) -> dict:
     res = {}
     if metrics is None:
         metrics = ["discriminative_score", "predictive_score"]

@@ -94,7 +94,7 @@ def tsne_plot(
     )
     _scatter(axes[1], tsne_res, n_real, "t-SNE")
 
-    fig.set(title=out_dir.split("/")[-2])
+    fig.suptitle(out_dir.split("/")[-2])
     h, l = axes[0].get_legend_handles_labels()
     leg = fig.legend(
         h,
@@ -119,6 +119,7 @@ def distribution(
     syn = _subsample(X_syn, n_max, rng).ravel()
 
     fig, ax = plt.subplots(figsize=(3.3, 2.6))
+    fig.suptitle(out_dir.split("/")[-2])
     sns.kdeplot(
         real, color=C_REAL, lw=2, label="Original", ax=ax, clip=value_range, cut=0
     )
@@ -132,9 +133,8 @@ def distribution(
         clip=value_range,
         cut=0,
     )
-    ax.set(
-        title=out_dir.split("/")[-2], xlabel="Value", ylabel="Density", xlim=value_range
-    )
+    # title=out_dir.split("/")[-2]
+    ax.set(xlabel="Value", ylabel="Density", xlim=value_range)
     ax.legend(frameon=False)
     sns.despine(ax=ax)
     fig.tight_layout()
@@ -148,7 +148,7 @@ def alpha_p(results: dict, seed: int, out_dir: str, label: str = "Generated"):
         ("beta_c_c", r"$\beta$-coverage", r"$\beta$", r"$C_\beta$"),
     ]
     fig, axes = plt.subplots(1, 2, figsize=(6.5, 3.0), sharex=True, sharey=True)
-    fig.set(title=out_dir.split("/")[-2])
+    fig.suptitle(out_dir.split("/")[-2])
     for ax, (k, title, xl, yl) in zip(axes, panels):
         m, s = np.asarray(results[k]), np.asarray(results[k + "_std"])
         ax.plot([0, 1], [0, 1], "k--", lw=1, label="Ideal")

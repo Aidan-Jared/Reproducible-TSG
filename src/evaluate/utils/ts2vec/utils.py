@@ -168,7 +168,6 @@ def train_TS2Vec(
     batch_size=16,
     temporal_unit=0,
     max_train_length=None,
-    crop_quantum=1,
     *,
     seed,
     key,
