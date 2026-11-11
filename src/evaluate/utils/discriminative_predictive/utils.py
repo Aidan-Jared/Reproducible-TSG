@@ -121,10 +121,10 @@ def train_discriminator(
             pbar.set_postfix({"loss": float(loss)})
 
     n_r, n_f = test_X.shape[0], test_X_syn.shape[0]
-    _, p_r = jnp.concatenate(
+    p_r = jnp.concatenate(
         [jax.vmap(model)(test_X[i : i + 1024])[1] for i in range(0, len(test_X), 1024)]
     )  # (n_r, 1), sigmoid output
-    _, p_f = jnp.concatenate(
+    p_f = jnp.concatenate(
         [
             jax.vmap(model)(test_X[i : i + 1024])[1]
             for i in range(0, len(test_X_syn), 1024)

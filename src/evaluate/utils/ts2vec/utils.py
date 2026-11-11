@@ -1,7 +1,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from cloudpickle.cloudpickle import k
+import numpy as np
 from jaxtyping import Array, PRNGKeyArray, PyTree
 from optax import GradientTransformationExtraArgs, adamw
 from tqdm import tqdm
@@ -9,6 +9,9 @@ from tqdm import tqdm
 from src.utils import dataloader
 
 from .ts2vec import TS2Encoder
+
+jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
 
 def model_forward(
@@ -22,8 +25,8 @@ def model_forward(
 
 def _swa(swa_model, current_model, averaged):
     averaged += 1
-    swa_param, swa_static = eqx.partition(swa_model, eqx.is_array)
-    cur_param, _ = eqx.partition(current_model, eqx.is_array)
+    swa_param, swa_static = eqx.partition(swa_model, eqx.is_inexact_array)
+    cur_param, _ = eqx.partition(current_model, eqx.is_inexact_array)
 
     updated_params = jax.tree.map(
         lambda s, c: s + (c - s) / averaged, swa_param, cur_param
@@ -43,9 +46,7 @@ def build_TS2Vec(
 ) -> tuple[TS2Encoder, GradientTransformationExtraArgs, PyTree]:
     model = TS2Encoder(input_dims, output_dims, hidden_dims, depth, key=key)
 
-    swa_model = model
-    model, _ = _swa(swa_model, model, 0)
-    optim = adamw(lr)
+    optim = adamw(lr, weight_decay=0.01)
     opt_state = optim.init(eqx.filter(model, eqx.is_array))
     return model, optim, opt_state
 
@@ -67,7 +68,7 @@ def pad_nan_to_target(
         npad[axis] = (pad_size // 2, pad_size - pad_size // 2)
     else:
         npad[axis] = (0, pad_size)
-    return jnp.pad(array, pad_width=pad_size, mode="constant", constant_values=jnp.nan)
+    return jnp.pad(array, pad_width=npad, mode="constant", constant_values=jnp.nan)
 
 
 def split_with_nan(array: Array, sections: int, axis: int = 0) -> list[Array]:
@@ -87,11 +88,6 @@ def centerize_vary_len_series(x: Array) -> Array:
     offset = offset.at[offset < 0].add(x.shape[1])
     column_idx = column_idx - offset[:, jnp.newaxis]
     return x[rows, column_idx]
-
-
-from functools import partial
-
-import numpy as np
 
 
 def _max_pool(x, kernel, stride=1, pad=0):  # x: (B, T, C), pools over T
@@ -187,8 +183,6 @@ def train_TS2Vec(
             train_data = jnp.concatenate(
                 split_with_nan(train_data, sections, axis=1), axis=0
             )
-    # ... your NaN-row filtering / centerize here, unchanged ...
-
     # shard = Sharding()
     bs = min(batch_size, len(train_data))
     # bs -= bs % shard.n
@@ -199,10 +193,12 @@ def train_TS2Vec(
             num_epochs=None,
             batch_size=bs,
             seed=seed,
-            repeat=True
+            repeat=True,
         )
     )
 
+    swa_model = model
+    n = 0
     steps_per_epoch = max(1, len(train_data) // bs)
     total = min(
         ([n_epochs * steps_per_epoch] if n_epochs is not None else [])
@@ -247,11 +243,12 @@ def train_TS2Vec(
         model, opt_state, loss = step(
             model, opt_state, next(loader), step_keys[i], *crops[i]
         )
+        swa_model, n = _swa(swa_model, model, n)
         losses.append(loss)  # stays on device
         if (i + 1) % steps_per_epoch == 0:
             loss_log.append(float(jnp.mean(jnp.stack(losses))))
             losses = []
-    return model
+    return swa_model
 
 
 def eval_with_pooling(
@@ -305,27 +302,22 @@ def encode_TS2Vec(
     model = eqx.nn.inference_mode(model)
 
     @eqx.filter_jit
-    def fwd(x, slicing, window):
+    def run(model, x, slicing, window, mask, key):
         return eval_with_pooling(model, x, mask, slicing, window, key=key)
-
-    def run(x, slicing, window):
-        return jnp.asarray(
-            eqx.filter_jit(
-                lambda x_: eval_with_pooling(model, x_, mask, slicing, window, key=key)
-            )(x)
-        )
 
     outputs = []
     epochs = n_samples // batch_size
     loader = dataloader(data, batch_size=batch_size, seed=None, num_epochs=epochs)
     pbar = tqdm(zip(range(epochs), loader), total=epochs)
     for _, x in pbar:
+        key, subkey = jax.random.split(key)
         if sliding_length is None:
-            out = run(x, None, encoding_window)
+            out = run(model, x, None, encoding_window, mask, key=subkey)
         else:
             win = None if encoding_window == "full_series" else encoding_window
             reprs = []
             for i in range(0, ts_l, sliding_length):
+                key, subkey = jax.random.split(key)
                 l = i - sliding_padding
                 r = i + sliding_length + (sliding_padding if not causal else 0)
                 x_sl = _pad_nan(
@@ -335,9 +327,12 @@ def encode_TS2Vec(
                 )
                 reprs.append(
                     run(
+                        model,
                         x_sl,
                         slice(sliding_padding, sliding_padding + sliding_length),
                         win,
+                        mask,
+                        subkey,
                     )
                 )
             out = jnp.concatenate(reprs, axis=1)

@@ -35,7 +35,7 @@ class SamePadConv(eqx.Module):
     def __call__(self, x: Array):
         out = self.conv(x)
         if self.remove > 0:
-            out = out[:, :, : -self.remove]
+            out = out[:, : -self.remove]
         return out
 
 
@@ -70,10 +70,10 @@ class ConvBlock(eqx.Module):
     def __call__(self, x):
         res = x if self.projector is None else self.projector(x)
 
-        x = jax.nn.gelu(x)
+        x = jax.nn.gelu(x, approximate=False)
         x = self.conv1(x)
 
-        x = jax.nn.gelu(x)
+        x = jax.nn.gelu(x, approximate=False)
         x = self.conv2(x)
 
         return x + res
@@ -100,7 +100,7 @@ class DilatedConvEncoder(eqx.Module):
 
     def __call__(self, x):
         for layer in self.net:
-            x = layer(x)
+            x = eqx.filter_checkpoint(layer)(x)
         return x
 
 
@@ -135,30 +135,24 @@ class TS2Encoder(eqx.Module):
         self.inference = False
 
     def __call__(self, x, mask=None, *, key: PRNGKeyArray):
-        nan_mask = jnp.any(jnp.isnan(x), -1, keepdims=True)
-        x = jnp.where(nan_mask, 0.0, x)
-        # x = x.at[nan_mask].set(0)
-
+        valid = ~jnp.any(jnp.isnan(x), axis=-1)
+        x = jnp.where(valid[:, None], x, 0.0)
         x = jax.vmap(self.input_fc)(x)
 
         subkey1, subkey2 = jax.random.split(key)
 
         if mask is None:
-            if self.inference == False:
-                mask = self.mask_mode
-            else:
-                mask = "all_true"
-
+            mask = "all_true" if self.inference else self.mask_mode
         if mask == "binomial":
-            mask = jax.random.bernoulli(subkey1, p=0.5, shape=(x.shape[0], x.shape[1]))
+            m = jax.random.bernoulli(subkey1, p=0.5, shape=(x.shape[0],))
         elif mask == "all_true":
-            mask = jnp.zeros_like(x, dtype=jnp.bool_)
+            m = jnp.ones(x.shape[0], dtype=jnp.bool_)
 
-        x = jnp.where((mask & nan_mask) == False, x, 0)
+        m = m & valid
 
-        # x = x.transpose(1, 2)
+        x = jnp.where(m[:, None], x, 0.0)
+
         x = self.feature_extractor(x.T)
-        x = self.dropout(x, key=subkey2)
 
         # x = x.transpose(1, 2)
-        return x.T
+        return self.dropout(x, key=subkey2).T

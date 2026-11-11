@@ -120,8 +120,12 @@ def _rnn_eval(
         seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
         model = RNNEval(
-            in_channels=X.shape[2] - 1 if score_fn.__name__ == "train_predictor" else X.shape[2],
-            hidden_size=(X.shape[2] - 1) // 2 if score_fn.__name__ == "train_predictor" else X.shape[2] // 2,
+            in_channels=X.shape[2] - 1
+            if score_fn.__name__ == "train_predictor"
+            else X.shape[2],
+            hidden_size=(X.shape[2] - 1) // 2
+            if score_fn.__name__ == "train_predictor"
+            else X.shape[2] // 2,
             out_size=1,
             cell_type=cell_type,
             key=subkey1,
@@ -157,6 +161,7 @@ def rnn_models(
     if metrics is None:
         metrics = ["discriminative_score", "predictive_score"]
     if "discriminative_score" in metrics:
+        print("training discriminative model")
         dis, dis_std = _rnn_eval(
             X,
             X_syn,
@@ -170,6 +175,7 @@ def rnn_models(
         res["discriminative_score"] = dis.item()
         res["discriminative_score_std"] = dis_std.item()
     if "predictive_score" in metrics:
+        print("training predictive model")
         pred, pred_std = _rnn_eval(
             X, X_syn, train_predictor, cell_type, runs, iterations, batch_size, key=key
         )
@@ -207,6 +213,7 @@ def ts2vec_metrics(
         Delta_precision_betas = []
         authenticities = []
 
+    print("training ts2vec")
     for seed in seeds:
         seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
