@@ -4,7 +4,6 @@ import os
 import zipfile
 
 import grain
-import jax
 import jax.numpy as jnp
 import numpy as np
 import polars as pl
@@ -251,8 +250,10 @@ def dataloader(
     batch_size: int = 16,
     seed: int | None = 0,
     repeat: bool = False,
+    shard: Sharding | None = None,
 ):
-    shard = Sharding()
+    if shard is None:
+        shard = Sharding()
     ds = grain.MapDataset.source(source)
     if seed is not None:
         ds = ds.shuffle(seed=seed)

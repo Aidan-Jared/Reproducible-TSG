@@ -24,6 +24,7 @@ dependencies = [
     "pyprojroot>=0.3.0",
     "requests>=2.34.2",
     "scikit-learn>=1.9.1",
+    "seaborn>=0.13.2",
     "statsmodels>=0.15.0",
     "tqdm>=4.70.1",
     "xprof>=2.24.2",
