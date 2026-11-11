@@ -107,7 +107,7 @@ def main(cfg: DictConfig):
         )
         X_syn = jnp.load(syn_dir)
         results = evaluate(
-            X, X_syn, cfg.mode.metrics, seed=cfg.seed, runs=cfg.mode.runs
+            X, X_syn, seed=cfg.seed,**cfg.mode
         )
 
         with open(cfg.save + "_metrics.json", "r") as f:

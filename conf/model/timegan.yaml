@@ -4,7 +4,7 @@ hidden_size: 24
 num_layers: 3
 cell_type: gru
 lr: 0.001
-iterations: 1 #0000
+iterations: 10000
 batch_size: 128
 print_every: 100
 gamma: 1.0
