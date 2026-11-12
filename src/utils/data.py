@@ -178,17 +178,20 @@ class Dataset(grain.sources.RandomAccessDataSource):
             self.name = name
             self.root = root
 
-            if not os.path.isfile(self.raw_path):
-                self.download()
             paths = {
                 "train": self.train_path,
                 "valid": self.valid_path,
                 "test": self.test_path,
             }
+            minmax_path = self.stats_path
+
+            if not os.path.isfile(self.raw_path) and not (
+                    os.path.isfile(paths[split]) and os.path.isfile(minmax_path)
+            ):
+                self.download()
+
             self._data = jnp.load(paths[split])
-            self.lo, self.hi = jnp.load(
-                os.path.join(self.out_dir, f"{self.name}_minmax.npy")
-            )
+            self.lo, self.hi = jnp.load(minmax_path)
         if data is not None:
             self._data = data
 
