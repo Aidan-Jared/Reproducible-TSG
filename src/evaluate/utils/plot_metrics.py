@@ -3,7 +3,9 @@ import os
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
-from jax.extend.mlir.dialects.sparse_tensor import out
+from jax import random as jr
+from jax import vmap
+from scipy.stats import gaussian_kde
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
@@ -20,9 +22,9 @@ plt.rcParams.update(
 )
 
 
-def _subsample(X, n_max, rng):
-    X = np.asarray(X)
-    return X[rng.choice(len(X), min(n_max, len(X)), replace=False)]
+def _subsample(X, n_max, key):
+    idx = jr.choice(key, X.shape[0], shape=(min(n_max, X.shape[0]),), replace=False)
+    return X[idx]
 
 
 def _save(fig, out_dir, name):
@@ -34,20 +36,24 @@ def _save(fig, out_dir, name):
     return path
 
 
-def _scatter(ax, res, n_real, title, xlabel="", ylabel=""):
+def _scatter(ax, res, n_real, title, xlabel="", ylabel="", err=None):
+    # err: (n_syn, 2) std in x/y for the generated points
+    if err is not None:
+        syn_xy = res[n_real:]
+        ax.errorbar(
+            syn_xy[:, 0], syn_xy[:, 1],
+            xerr=err[:, 0], yerr=err[:, 1],
+            fmt="none", ecolor=C_SYN, elinewidth=0.4, alpha=0.25,
+            capsize=0, zorder=1, rasterized=True,
+        )
     for sl, c, lab in [
         (slice(0, n_real), C_REAL, "Original"),
         (slice(n_real, None), C_SYN, "Generated"),
     ]:
         ax.scatter(
-            res[sl, 0],
-            res[sl, 1],
-            c=c,
-            s=6,
-            alpha=0.5,
-            linewidths=0,
-            label=lab,
-            rasterized=True,
+            res[sl, 0], res[sl, 1],
+            c=c, s=6, alpha=0.5, linewidths=0,
+            label=lab, rasterized=True, zorder=2,
         )
     ax.set_title(title)
     ax.set_xticks([])
@@ -66,19 +72,35 @@ def tsne_plot(
     n_max: int = 1000,
     perplexity: float = 30,
     summary: str = "flatten",
+    show_err: bool = True,
 ):
-    rng = np.random.default_rng(seed)
-    real, syn = _subsample(X, n_max, rng), _subsample(X_syn, n_max, rng)
-    if summary == "flatten":  # (N, T*F), keeps temporal structure
-        real, syn = real.reshape(len(real), -1), syn.reshape(len(syn), -1)
-    else:  # "feature_mean": (N, T), as in TimeGAN
-        real, syn = real.mean(-1), syn.mean(-1)
-    n_real = len(real)
-    data = np.concatenate([real, syn])
+    key = jr.PRNGKey(seed)
+    real, syn = (
+        _subsample(X, n_max, key),
+        vmap(_subsample, in_axes=(0, None, None))(X_syn, n_max, key),
+    )
+    real, syn = np.asarray(real), np.asarray(syn)  # (n, T, F), (S, n, T, F)
 
-    pca = PCA(n_components=2).fit(real)  # fit on real only
-    pca_res = pca.transform(data)
-    tsne_res = TSNE(
+    if summary == "flatten":  # keeps temporal structure
+        real = real.reshape(real.shape[0], -1)  # (n, T*F)
+        syn = syn.reshape(syn.shape[0], syn.shape[1], -1)  # (S, n, T*F)
+    else:  # "feature_mean", as in TimeGAN
+        real = real.mean(-1)  # (n, T)
+        syn = syn.mean(-1)  # (S, n, T)
+
+    S, n_syn, D = syn.shape
+    n_real = real.shape[0]
+
+    # ---- PCA (fit on real only; project every draw) ----
+    pca = PCA(n_components=2).fit(real)
+    real_pca = pca.transform(real)
+    syn_pca_all = np.stack([pca.transform(s) for s in syn])  # (S, n, 2)
+    syn_pca, syn_pca_std = syn_pca_all.mean(0), syn_pca_all.std(0)
+    pca_res = np.concatenate([real_pca, syn_pca])
+
+    # ---- t-SNE (joint embedding of real + all draws) ----
+    data = np.concatenate([real, syn.reshape(S * n_syn, D)])
+    tsne_all = TSNE(
         n_components=2,
         perplexity=perplexity,
         max_iter=1000,
@@ -86,24 +108,27 @@ def tsne_plot(
         learning_rate="auto",
         random_state=seed,
     ).fit_transform(data)
+    real_tsne = tsne_all[:n_real]
+    syn_tsne_all = tsne_all[n_real:].reshape(S, n_syn, 2)
+    syn_tsne, syn_tsne_std = syn_tsne_all.mean(0), syn_tsne_all.std(0)
+    tsne_res = np.concatenate([real_tsne, syn_tsne])
 
     fig, axes = plt.subplots(1, 2, figsize=(6.5, 3.2))
     ev = pca.explained_variance_ratio_
     _scatter(
-        axes[0], pca_res, n_real, "PCA", f"PC1 ({ev[0]:.0%})", f"PC2 ({ev[1]:.0%})"
+        axes[0], pca_res, n_real, "PCA", f"PC1 ({ev[0]:.0%})", f"PC2 ({ev[1]:.0%})",
+        err=syn_pca_std if show_err else None,
     )
-    _scatter(axes[1], tsne_res, n_real, "t-SNE")
+    _scatter(
+        axes[1], tsne_res, n_real, "t-SNE",
+        err=syn_tsne_std if show_err else None,
+    )
 
     fig.suptitle(out_dir.split("/")[-2])
     h, l = axes[0].get_legend_handles_labels()
     leg = fig.legend(
-        h,
-        l,
-        loc="lower center",
-        ncol=2,
-        frameon=False,
-        markerscale=3,
-        bbox_to_anchor=(0.5, -0.04),
+        h, l, loc="lower center", ncol=2, frameon=False,
+        markerscale=3, bbox_to_anchor=(0.5, -0.04),
     )
     for lh in leg.legend_handles:
         lh.set_alpha(1)
@@ -114,30 +139,36 @@ def tsne_plot(
 def distribution(
     X, X_syn, seed: int, out_dir: str, n_max: int = 1000, value_range=(0, 1)
 ):
-    rng = np.random.default_rng(seed)
-    real = _subsample(X, n_max, rng).ravel()  # all values, not per-sample means
-    syn = _subsample(X_syn, n_max, rng).ravel()
+    key = jr.PRNGKey(seed)
+    # rng = np.random.default_rng(seed)
+    real = _subsample(X, n_max, key).ravel()  # all values, not per-sample means
+    syn = vmap(_subsample, in_axes=(0, None, None))(X_syn, n_max, key).reshape(X_syn.shape[0], -1)
+    real = np.asarray(real)
+    syn = np.asarray(syn)
 
+    lo, hi = value_range if value_range is not None else (
+        min(real.min(), syn.min()), max(real.max(), syn.max())
+    )
+    grid = np.linspace(lo, hi, 512)
+
+    syn_dens = np.stack([gaussian_kde(s)(grid) for s in syn])  # (S, 512)
+    syn_mean, syn_std = syn_dens.mean(0), syn_dens.std(0)
+    
     fig, ax = plt.subplots(figsize=(3.3, 2.6))
     fig.suptitle(out_dir.split("/")[-2])
-    sns.kdeplot(
-        real, color=C_REAL, lw=2, label="Original", ax=ax, clip=value_range, cut=0
-    )
-    sns.kdeplot(
-        syn,
+    
+    ax.plot(grid, gaussian_kde(real)(grid), color=C_REAL, lw=2, label="Original")
+    ax.plot(grid, syn_mean, color=C_SYN, lw=2, ls="--", label="Generated")
+    ax.fill_between(
+        grid,
+        np.clip(syn_mean - syn_std, 0, None),  # density can't be negative
+        syn_mean + syn_std,
         color=C_SYN,
-        lw=2,
-        ls="--",
-        label="Generated",
-        ax=ax,
-        clip=value_range,
-        cut=0,
+        alpha=0.25,
+        linewidth=0,
     )
-    # title=out_dir.split("/")[-2]
-    ax.set(xlabel="Value", ylabel="Density", xlim=value_range)
-    ax.legend(frameon=False)
-    sns.despine(ax=ax)
-    fig.tight_layout()
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(bottom=0) 
     return _save(fig, out_dir, f"distribution_seed_{seed}.pdf")
 
 

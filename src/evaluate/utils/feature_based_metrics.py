@@ -95,6 +95,7 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
             acf.append(jnp.mean(y, (0, 1)) / std)
         return jnp.stack(acf)
 
+
     acf_real = _acf(X, max_lag)
     acf_syn = _acf(X_syn, max_lag)
 

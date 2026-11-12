@@ -1,10 +1,32 @@
-import datetime
 from typing import assert_type
 
 import jax
+import jax.numpy as jnp
 from jaxtyping import Array
 
 from .utils import *
+
+eval_metrics = {
+    "MDD": jax.tree_util.Partial(mdd, n_bins=50),
+    "ACD": jax.tree_util.Partial(acd, max_lag=64),
+    "SD": sd,
+    "KD": kd,
+    "autocorrelation": jax.tree_util.Partial(autocorrelation, max_lag=4),
+    "ED": ed,
+    "DTW": dtw,
+    "acs": acs,
+}
+
+
+def eval(X: Array, X_syn: Array, metrics: list[str]):
+    results = {}
+    for j, (metric, fn) in enumerate(eval_metrics.items()):
+        if metric not in metrics:
+            continue
+        res = jax.vmap(fn, in_axes=(None, 0))(X, X_syn).tolist()
+        results[f"{metric}_mean"] = jnp.mean(jnp.array(res))
+        results[f"{metric}_std"] = jnp.std(jnp.array(res))
+    return results
 
 
 def evaluate(
@@ -37,7 +59,7 @@ def evaluate(
     assert_type(X, Array)
     assert_type(X_syn, Array)
 
-    assert X.shape == X_syn.shape, "X and X_syn should be the same shape"
+    # assert X.shape == X_syn.shape, "X and X_syn should be the same shape"
 
     results = {}
 
@@ -81,37 +103,9 @@ def evaluate(
                 key=subkey2,
             )
         )
-
-    # feature-based
-    if "MDD" in metrics:
-        print("caluculating mdd")
-        results["MDD"] = mdd(X, X_syn, n_bins=50).item()
-    if "ACD" in metrics:
-        print("caluculating acd")
-        results["ACD"] = acd(X, X_syn, max_lag=64).item()
-    if "SD" in metrics:
-        print("caluculating sd")
-        results["SD"] = sd(X, X_syn).item()
-    if "KD" in metrics:
-        print("caluculating kd")
-        results["KD"] = kd(X, X_syn).item()
-    if "autocorrelation" in metrics:
-        print("caluculating autocorrelation")
-        results["autocorrelation"] = autocorrelation(X, X_syn, max_lag=4).item()
-
-    # distance-based measures
-    if "ED" in metrics:
-        print("calculating ed")
-        results["ED"] = ed(X, X_syn).item()
-    if "DTW" in metrics:
-        print("calculating dtw")
-        results["DTW"] = dtw(X, X_syn).item()
-    if "acs" in metrics:
-        print("calculating acs")
-        results["acs"] = acs(X, X_syn).item()
-
+    results = eval(X, X_syn, metrics)
     # plots
-    if "tsne" in metrics:
+    if "t-SNE" in metrics:
         print("tsne plot")
         tsne_plot(X, X_syn, seed, kwargs["image_dir"])
     if "distribution" in metrics:

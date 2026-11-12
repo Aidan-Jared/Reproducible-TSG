@@ -126,7 +126,7 @@ def train_discriminator(
     )  # (n_r, 1), sigmoid output
     p_f = jnp.concatenate(
         [
-            jax.vmap(model)(test_X[i : i + 1024])[1]
+            jax.vmap(model)(test_X_syn[i : i + 1024])[1]
             for i in range(0, len(test_X_syn), 1024)
         ]
     )  # (n_f, 1)

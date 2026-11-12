@@ -17,7 +17,7 @@ from hydra.utils import get_method
 from omegaconf import DictConfig, OmegaConf
 
 from src.evaluate.evaluate import *
-from src.utils import Dataset, generate
+from src.utils import Dataset, generate, load_npy_glob
 
 
 @hydra.main(version_base=None, config_path="conf", config_name="config")
@@ -102,13 +102,15 @@ def main(cfg: DictConfig):
             cfg.dataset.root, "ori", cfg.dataset.name, f"{cfg.dataset.name}_train.npy"
         )
         X = jnp.load(data_dir)
-        syn_dir = os.path.join(
-            cfg.dataset.root,
-            "syn",
-            cfg.dataset.name,
-            f"{cfg.model.name}_{cfg.seed}.npy",
-        )
-        X_syn = jnp.load(syn_dir)
+        # syn_dir = os.path.join(
+        #     cfg.dataset.root,
+        #     "syn",
+        #     cfg.dataset.name,
+        #     f"{cfg.model.name}_*.npy",
+        # )
+        syn_dir = "./data/dummy*.npy"
+        # name = cfg.model.name + "_" + cfg.dataset.name + "_"
+        X_syn = load_npy_glob(syn_dir)
         results = evaluate(X, X_syn, seed=cfg.seed, **cfg.mode)
 
         with open(cfg.save + "_metrics.json", "r") as f:

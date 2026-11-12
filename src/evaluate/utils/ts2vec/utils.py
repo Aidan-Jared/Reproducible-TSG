@@ -295,7 +295,7 @@ def encode_TS2Vec(
     *,
     key: PRNGKeyArray,
 ) -> Array:
-    assert data.ndim == 3
+    # assert data.ndim == 3
     n_samples, ts_l, _ = data.shape
 
     model = eqx.nn.inference_mode(model)

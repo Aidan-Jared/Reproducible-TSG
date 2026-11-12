@@ -1,5 +1,6 @@
 import contextlib
 import csv
+import glob
 import threading
 import time
 from datetime import datetime
@@ -10,7 +11,8 @@ import psutil
 import pynvml
 
 pynvml.nvmlInit()
-from equinox import Module, filter_shard, filter_vmap
+import jax.numpy as jnp
+from equinox import filter_shard, filter_vmap
 from jaxtyping import Array, PRNGKeyArray
 
 # from models import TTSGAN, TimeGAN, TimeVAE
@@ -169,6 +171,11 @@ class ResourceMonitor:
             self._writer.writerow(r)
         self._file.flush()
 
+def load_npy_glob(pattern, recursive=False):
+    files = sorted(glob.glob(pattern, recursive=recursive))
+    if not files:
+        raise FileNotFoundError(f"No files match {pattern}")
+    return jnp.asarray(jnp.stack([jnp.load(f) for f in files]))
 
 @jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None))
 def _step(model, z: Array, key: PRNGKeyArray) -> Array:

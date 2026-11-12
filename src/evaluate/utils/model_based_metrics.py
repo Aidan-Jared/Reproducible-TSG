@@ -114,6 +114,8 @@ def _rnn_eval(
     *,
     key: PRNGKeyArray,
 ):
+    if X_syn.ndim == 3:
+        X_syn = jnp.expand_dims(X_syn, 0)
     seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
     scores = []
     for seed in seeds:
@@ -131,17 +133,19 @@ def _rnn_eval(
             key=subkey1,
         )
 
-        scores.append(
-            score_fn(
-                model,
-                X,
-                X_syn,
-                iterations=iterations,
-                batch_size=batch_size,
-                seed=seed,
-                key=subkey2,
+        for i in range(X_syn.shape[0]):
+            subkey2 = jax.random.fold_in(subkey2, i)
+            scores.append(
+                score_fn(
+                    model,
+                    X,
+                    X_syn[i],
+                    iterations=iterations,
+                    batch_size=batch_size,
+                    seed=seed,
+                    key=subkey2,
+                )
             )
-        )
     scores = jnp.array(scores)
     return scores.mean(), scores.std()
 
@@ -241,25 +245,29 @@ def ts2vec_metrics(
 
         real_encode = encode_TS2Vec(model, X, batch_size=batch_size, key=key)
 
-        syn_encode = encode_TS2Vec(model, X_syn, batch_size=batch_size, key=key)
+        out = []
+        for i in range(X_syn.shape[0]):
+            out.append(encode_TS2Vec(model, X_syn[i], batch_size=batch_size, key=key))
+        syn_encode = jnp.stack(out, axis=0)
 
         if "FID" in metrics:
-            fids.append(fid(real_encode, syn_encode))
+            fids.append(jax.vmap(fid, in_axes=(None, 0))(real_encode, syn_encode))
         if "alpha_p" in metrics:
-            (
-                alphas,
-                alpha_p_c,
-                beta_c_c,
-                Delta_precision_alpha,
-                Delta_precision_beta,
-                authenticity,
-            ) = alpha_p(real_encode, syn_encode)
+            for i in range(X_syn.shape[0]):
+                (
+                    alphas,
+                    alpha_p_c,
+                    beta_c_c,
+                    Delta_precision_alpha,
+                    Delta_precision_beta,
+                    authenticity,
+                ) = alpha_p(real_encode, syn_encode[i])
 
-            alpha_p_cs.append(alpha_p_c)
-            beta_c_cs.append(beta_c_c)
-            Delta_precision_alphas.append(Delta_precision_alpha)
-            Delta_precision_betas.append(Delta_precision_beta)
-            authenticities.append(authenticity)
+                alpha_p_cs.append(alpha_p_c)
+                beta_c_cs.append(beta_c_c)
+                Delta_precision_alphas.append(Delta_precision_alpha)
+                Delta_precision_betas.append(Delta_precision_beta)
+                authenticities.append(authenticity)
 
     if "FID" in metrics:
         fids = jnp.array(fids)
