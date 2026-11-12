@@ -5,7 +5,7 @@ from jaxtyping import Array, PRNGKeyArray
 
 
 class RNNEval(eqx.Module):
-    cell: eqx.Module
+    cell: eqx.nn.GRUCell | eqx.nn.LSTMCell
     out: eqx.nn.Linear
     cell_type: str = eqx.field(static=True)
     hidden_size: int = eqx.field(static=True)
@@ -37,16 +37,19 @@ class RNNEval(eqx.Module):
     def _hidden(self, state):
         return state[0] if self.cell_type == "lstm" else state
 
+    def _scan(self, x):
+        def step(state, xt):
+            state = self.cell(xt, state)
+            return state, self._hidden(state)
+
+        _, hs = jax.lax.scan(step, self._init_state(), x)  # hs: (T, hidden)
+        return hs
+
+    def sequence(self, x: Array):
+        """Per-timestep outputs, for the predictor. (T, out_size)"""
+        return jax.vmap(self.out)(self._scan(x))
+
     def __call__(self, x: Array):
-        T = x.shape[0]
-
-        def step(state, carry):
-            xt, i = carry
-            new = self.cell(xt, state)
-            keep = i < T
-            state = jax.tree.map(lambda n, o: jnp.where(keep, n, o), new, state)
-            return state, None
-
-        last, _ = jax.lax.scan(step, self._init_state(), (x, jnp.arange(T)))
-        logits = self.out(self._hidden(last))
+        """One output per sequence, for the discriminator."""
+        logits = self.out(self._scan(x)[-1])
         return logits, jax.nn.sigmoid(logits)

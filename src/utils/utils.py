@@ -13,6 +13,8 @@ pynvml.nvmlInit()
 from equinox import Module, filter_shard, filter_vmap
 from jaxtyping import Array, PRNGKeyArray
 
+# from models import TTSGAN, TimeGAN, TimeVAE
+
 
 class Sharding:
     def __init__(self, axis: str = "batch"):
@@ -21,6 +23,10 @@ class Sharding:
         self.data = js.NamedSharding(self.mesh, js.PartitionSpec(axis))
         self.rep = js.NamedSharding(self.mesh, js.PartitionSpec())
         self.n = n
+        devs = list(self.mesh.devices.flat)
+        print(
+            f"training on {len(devs)}x {devs[0].platform} ({devs[0].device_kind}), ids={[d.id for d in devs]}"
+        )
 
     def replicate(self, tree):
         return filter_shard(tree, self.rep)
@@ -135,9 +141,7 @@ class ResourceMonitor:
             util = pynvml.nvmlDeviceGetUtilizationRates(h)
             mem = pynvml.nvmlDeviceGetMemoryInfo(h)
             try:
-                temp = pynvml.nvmlDeviceGetTemperature(
-                    h, pynvml.NVML_TEMPERATURE_GPU
-                )
+                temp = pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)
             except Exception:
                 temp = ""
             try:
@@ -166,14 +170,12 @@ class ResourceMonitor:
         self._file.flush()
 
 
-@jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None, None))
-def _step(model: Module, key: PRNGKeyArray, seq_len: int, dim: int) -> Array:
-    z = jax.random.uniform(key, shape=(seq_len, dim), minval=0, maxval=1)
+@jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None))
+def _step(model, z: Array, key: PRNGKeyArray) -> Array:
     return model(z, key=key)
 
 
-def generate(model: Module, data: Array, *, key: PRNGKeyArray) -> Array:
-    steps, seq_len, dim = data.shape
-    keys = jax.random.split(key, steps)
-    syn_data = _step(model, keys, seq_len, dim)
+def generate(model, data: Array, *, key: PRNGKeyArray) -> Array:
+    z = model.noise(key, data.shape[0])
+    syn_data = _step(model, z, key)
     return syn_data

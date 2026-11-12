@@ -11,6 +11,7 @@ from optax import (
     adamw,
     chain,
     clip_by_global_norm,
+    sigmoid_binary_cross_entropy,
 )
 from optax.schedules import linear_schedule
 from tqdm import tqdm
@@ -32,21 +33,14 @@ def hinge_loss(real_val: Array, fake_val: Array):
     return jnp.mean(jax.nn.relu(1.0 - real_val) + jnp.mean(jax.nn.relu(1.0 + fake_val)))
 
 
-def bce(y: Array, x: Array):
-    return jnp.mean(-(y * jnp.log(x) + (1 - y) * jnp.log(1 - x)))
+# def bce(y: Array, x: Array):
+#     return jnp.mean(-(y * jnp.log(x) + (1 - y) * jnp.log(1 - x)))
 
 
 def standard_loss_disc(real_val: Array, fake_val: Array):
-    real = jnp.full((real_val.shape[0],), 0.9, dtype=jnp.float32)
-    fake = jnp.full((fake_val.shape[0],), 0.1, dtype=jnp.float32)
-
-    real_val = jax.nn.sigmoid(real_val)
-    fake_val = jax.nn.sigmoid(fake_val)
-
-    d_r = bce(real_val, real)
-    d_f = bce(fake_val, fake)
-
-    return d_r + d_f
+    return jnp.mean(
+        sigmoid_binary_cross_entropy(real_val, jnp.full_like(real_val, 0.9))
+    ) + jnp.mean(sigmoid_binary_cross_entropy(fake_val, jnp.full_like(fake_val, 0.1)))
 
 
 def lsgan_dis(real_val: Array, fake_val: Array):
@@ -63,7 +57,9 @@ def grad_pen(
     D: Discriminator, real: Array, fake: Array, phi: float, *, key: PRNGKeyArray
 ):
     k1, k2 = jax.random.split(key)
-    alpha = jax.random.uniform(k1, shape=(real.shape[0], 1, 1, 1), dtype=real.dtype)
+    alpha = jax.random.uniform(
+        k1, shape=(real.shape[0],) + (1,) * (real.ndim - 1), dtype=real.dtype
+    )
 
     interp = alpha * real + ((1 - alpha) * fake)
 
@@ -82,11 +78,13 @@ def wgangp_disc(
     real_val: Array,
     fake_val: Array,
     disc: Discriminator,
+    x: Array,
+    fake: Array,
     phi: float,
     *,
     key: PRNGKeyArray,
 ):
-    penalty = grad_pen(disc, real_val, jax.lax.stop_gradient(fake_val), phi, key=key)
+    penalty = grad_pen(disc, x, fake, phi, key=key)
 
     d_loss = -jnp.mean(real_val) + jnp.mean(fake_val) + penalty * 10 / (phi**2)
     return d_loss + jnp.mean(real_val) ** 2 + 1e-3
@@ -119,13 +117,14 @@ def disc_step(
     if kwargs["loss"] == "lsgan":
         return lsgan_dis(real_validity, fake_validity)
     if kwargs["loss"] == "wgangp" or kwargs["loss"] == "wgangp-mode":
-        _, sk = jax.random.split(k1)
-        return wgangp_disc(real_validity, fake_validity, disc, kwargs["phi"], key=sk)
+        _, sk = jax.random.split(key)
+        return wgangp_disc(
+            real_validity, fake_validity, disc, x, fake, kwargs["phi"], key=sk
+        )
 
 
 def standard_loss_gen(fake_val: Array):
-    real = jnp.full((fake_val.shape[0],), 1.0, dtype=jnp.float32)
-    return bce(jax.nn.sigmoid(fake_val), real)
+    return jnp.mean(sigmoid_binary_cross_entropy(fake_val, jnp.ones_like(fake_val)))
 
 
 def lsgan_gen(fake_val: Array):
@@ -189,7 +188,7 @@ def train_step(
     **kwargs,
 ) -> tuple[Array, Array, Generator, Discriminator, PyTree, PyTree]:
     k1, k2 = jax.random.split(key)
-    z = jax.random.uniform(k1, (X.shape[0], kwargs["latent_dim"]))
+    z = jax.random.normal(k1, (X.shape[0], kwargs["latent_dim"]))
 
     d_loss, grads = eqx.filter_value_and_grad(disc_step)(
         disc, gen, X, z, key=k1, **kwargs
@@ -277,14 +276,17 @@ def train_TTSGAN(
             weight_decay=kwargs["weight_decay"],
         )
 
-    g_optim = chain(g_optim, clip_by_global_norm(5.0))
-    d_optim = chain(d_optim, clip_by_global_norm(5.0))
+    g_optim = chain(clip_by_global_norm(5.0), g_optim)
+    d_optim = chain(clip_by_global_norm(5.0), d_optim)
 
     g_opt_state = g_optim.init(eqx.filter(gen, eqx.is_inexact_array))
     d_opt_state = d_optim.init(eqx.filter(disc, eqx.is_inexact_array))
 
     epochs = (
-        jnp.ceil(kwargs["max_iter"] / (train_ds._data.shape[0] // kwargs["batch_size"]))
+        jnp.ceil(
+            kwargs["max_iter"]
+            / jnp.ceil(train_ds._data.shape[0] / kwargs["batch_size"])
+        )
         .astype(jnp.int32)
         .item()
     )
@@ -314,8 +316,7 @@ def train_TTSGAN(
         g_losses = []
         for step in pbar:
             (gen, disc) = eqx.nn.inference_mode((gen, disc), False)
-            if step != start:
-                train_it = iter(train)
+            train_it = iter(train)
             while True:
                 try:
                     x = next(train_it)
@@ -334,24 +335,24 @@ def train_TTSGAN(
                     d_losses.append(d_loss)
                     g_losses.append(g_loss)
 
-                    save(
-                        mgr,
-                        step + 1,
-                        (gen, disc),
-                        (g_opt_state, d_opt_state),
-                        key,
-                        train_it,
-                        **meta,
-                    )
                 except StopIteration:
                     break
+            save(
+                mgr,
+                step + 1,
+                (gen, disc),
+                (g_opt_state, d_opt_state),
+                key,
+                train_it,
+                **meta,
+            )
             (gen, disc) = eqx.nn.inference_mode((gen, disc), True)
 
             g_test = []
             d_test = []
             for x_test in test:
                 key, subkey = jax.random.split(key)
-                z = jax.random.uniform(
+                z = jax.random.normal(
                     subkey, (x_test.shape[0], kwargs["latent_dim"]), dtype=jnp.float32
                 )
                 g = forward(gen, z, jax.random.split(key, z.shape[0]))
@@ -369,7 +370,9 @@ def train_TTSGAN(
                     "test generator loss": jnp.mean(jnp.array(g_test)),
                 }
             )
+            d_losses = []
+            g_losses = []
     meta["done"] = True
-    save(mgr, step + 1, (gen, disc), (g_opt_state, d_opt_state), key, train_it, **meta)
+    save(mgr, epochs, (gen, disc), (g_opt_state, d_opt_state), key, train_it, **meta)
     gen = eqx.nn.inference_mode(gen, True)
     return gen

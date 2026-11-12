@@ -13,6 +13,9 @@ wheels/
 # data folders
 ./data/*
 *.npy
+*.json
+*.pdf
+*.png
 
 # run information
 outputs/

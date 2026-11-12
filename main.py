@@ -3,6 +3,8 @@ import logging
 import os
 from time import time
 
+import jax.numpy as jnp
+
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 logging.getLogger("orbax").setLevel(logging.WARNING)
 logging.getLogger("jax").setLevel(logging.WARNING)
@@ -61,8 +63,8 @@ def main(cfg: DictConfig):
 
         name = model_cfg.pop("name")
 
-        devices = " ".join(str(d) for d in jax.devices())
-        print(f"training {name} on{devices}")
+        # devices = " ".join(str(d) for d in jax.devices())
+        print(f"training {name}")
 
         start = time()
         model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
@@ -89,7 +91,7 @@ def main(cfg: DictConfig):
 
         os.makedirs("/".join(cfg.save.split("/")[:-1]), exist_ok=True)
 
-        with open(cfg.save + "_time.json", "a") as f:
+        with open(cfg.save + "_metrics.json", "w") as f:
             json.dump(time_data, f)
 
     if cfg.mode.name == "evaluate":
@@ -105,8 +107,13 @@ def main(cfg: DictConfig):
         )
         X_syn = jnp.load(syn_dir)
         results = evaluate(
-            X, X_syn, cfg.mode.metrics, seed=cfg.seed, runs=cfg.mode.runs
+            X, X_syn, seed=cfg.seed,**cfg.mode
         )
+
+        with open(cfg.save + "_metrics.json", "r") as f:
+            times = json.load(f)
+        results.update(times)
+
         with open(cfg.save + "_metrics.json", "w") as f:
             json.dump(results, f)
 

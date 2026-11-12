@@ -12,6 +12,8 @@ def _bit_length(x: int):
 
 
 def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
+    max_lag = min(max_lag, X.shape[1])
+
     def _auto(x: Array):
         x = x - x.mean(axis=1, keepdims=True)
         n_fft = 1 << _bit_length(2 * x.shape[1] - 1)
@@ -81,6 +83,8 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
         std = jnp.var(x, axis=(0, 1))
 
         acf = []
+
+        max_lag = min(max_lag, x.shape[1])
 
         for i in range(max_lag):
             if i > 0:
