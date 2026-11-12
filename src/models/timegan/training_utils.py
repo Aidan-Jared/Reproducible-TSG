@@ -87,7 +87,6 @@ def emb_loss_fn(es, x):
     X_tilde = jax.vmap(rec)(H)
     return emb_loss1(x, X_tilde)
 
-
 def sup_loss_fn(sup, emb, x):
     H = jax.vmap(emb)(x)
     H_hat_s = jax.vmap(sup)(H)
@@ -268,7 +267,7 @@ def train_TimeGAN(
 
     (state, start, it, meta) = restore(
         mgr, state, it
-    )  # checkpoint logic needs to be rewritten
+    )
 
     shard = Sharding()
 
@@ -318,7 +317,7 @@ def train_TimeGAN(
                 save(
                     mgr,
                     i + 1,
-                    (es[0], rec, es[1], gen, disc),  # ty: ignore[invalid-argument-type]
+                    (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type] Melle: match the order of checkpoint initialisation ?
                     (sR0, sS, sG, sR, sD),
                     key,
                     it,
@@ -358,16 +357,19 @@ def train_TimeGAN(
                 )
                 pbar.set_postfix(g=float(g_l), e=float(e_l), d=float(d_l))
 
-    meta["done"] = True
-    save(
-        mgr,
-        3 * iterations,
-        (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
-        (sR0, sS, sG, sR, sD),
-        key,
-        it,
-        **meta,
-    )
+    if not meta.get("done", False):
+        meta["done"] = True
+        save(
+            mgr,
+            3 * iterations +1,  #own identifier for last checkpoint
+            (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
+            (sR0, sS, sG, sR, sD),
+            key,
+            it,
+            force=True,
+            **meta,
+        )
+    mgr.wait_until_finished()
 
     timegan = TimeGAN(rec, gen, sup, train_ds._data.shape[1])
 

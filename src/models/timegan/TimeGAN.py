@@ -68,8 +68,6 @@ class RNNBlock(eqx.Module):
 class TimeGAN(eqx.Module):
     recovery: RNNBlock
     generator: RNNBlock
-    supervisor: RNNBlock
-
     in_channels: int = eqx.field(static=True)
     seq_len: int = eqx.field(static=True)
 
@@ -91,5 +89,4 @@ class TimeGAN(eqx.Module):
 
     def __call__(self, x: Array, *, key: PRNGKeyArray) -> Array:
         e_hat = self.generator(x)
-        e_hat = self.supervisor(e_hat)
         return self.recovery(e_hat)
