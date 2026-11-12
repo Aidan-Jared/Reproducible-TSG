@@ -3,6 +3,7 @@ import logging
 import os
 from time import time
 
+import jax
 import jax.numpy as jnp
 
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
