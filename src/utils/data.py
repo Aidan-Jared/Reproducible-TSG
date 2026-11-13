@@ -161,12 +161,19 @@ def prepare_dataset(
     seq_length: int,
     train_frac: float,
     valid_frac: float,
+    drop_nonfinite: bool = False, # True: raise on inf, nan-safe scaling, drop non-finite windows. False: original behaviour
 ) -> None:
     """Create train, validation, and test window subsets."""
 
     raw_path = os.path.join(root, "raw", os.path.basename(url))
 
     series = READERS[name](raw_path)
+
+    if drop_nonfinite: # handle NaN and inf values prior to split
+        if np.isnan(series).all(axis=0).any():
+            raise ValueError("A column is entirely NaN")
+        if np.isinf(series).any():
+            raise ValueError("Series contains infinite values")
 
     train_end = int(len(series) * train_frac)
     valid_end = int(len(series) * (train_frac + valid_frac))
@@ -177,14 +184,27 @@ def prepare_dataset(
         "test": series[valid_end:],
     }
 
-    """Scale everything on the training dataset."""
-    lo = portions["train"].min(axis=0)
-    hi = portions["train"].max(axis=0)
+    if drop_nonfinite:
+        if not np.isfinite(portions["train"]).any(axis=0).all():
+            raise ValueError("A training feature has no finite observations")
+        """Scale everything on the training dataset."""
+        lo = np.nanmin(portions["train"], axis=0)
+        hi = np.nanmax(portions["train"], axis=0)
+    else: 
+        """Scale everything on the training dataset."""
+        lo = (portions["train"].min(axis=0))
+        hi = (portions["train"].max(axis=0))
 
     def windows(part: np.ndarray) -> np.ndarray:
         scaled = (part - lo) / (hi - lo + 1e-7)
         result = sliding_window_view(scaled, seq_length, axis=0)
-        return np.ascontiguousarray(result.transpose(0, 2, 1))
+        result = np.ascontiguousarray(result.transpose(0, 2, 1))
+        if not drop_nonfinite:
+            return result
+        keep = np.isfinite(result).all(axis=(1, 2)) # drop a window touching a non-finite entry
+        if not keep.all():
+            print(f"{name}: dropped {(~keep).sum()}/{len(keep)} windows with NaNs")
+        return result[keep]
 
     out_dir = os.path.join(root, "ori", name)
     os.makedirs(out_dir, exist_ok=True)
