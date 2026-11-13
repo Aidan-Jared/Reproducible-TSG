@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 
 from src.evaluate.utils import *
-from src.evaluate.utils.ts2vec.utils import build_TS2Vec, encode_TS2Vec
 
 from .generators import *
 
@@ -49,13 +48,9 @@ def sweep(fn, args, kappas, key, batch_size=4):
     return jax.lax.map(body, (kappas, keys), batch_size=batch_size)
 
 
-def generate_all(
-    X, X_syn, model, kappas, dir, seed, overwrite=False, eval=True, **kwargs
-):
+def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
     os.makedirs(dir, exist_ok=True)
-    # kappas = jnp.asarray(kappas, dtype=jnp.float32)
     base = jax.random.PRNGKey(seed)
-    resutls = {}
 
     jnp.save(os.path.join(dir, f"seed_{seed}_kappas.npy"), jnp.asarray(kappas))
     methods = {
@@ -77,11 +72,8 @@ def generate_all(
         try:
             out = sweep(fn, args, kappas, key)  # (K, N, T, F)
         except Exception as e:  # not traceable (wavelet, etc.)
-            # print(f"{name}: not vmappable ({type(e).__name__}), falling back to a loop")
             ks = jax.random.split(key, len(kappas))
             out = jnp.stack([fn(*args, float(k), key=kk) for k, kk in zip(kappas, ks)])
-        if eval:
-            resutls.update(eval_psuedo(X, out, fname, key=key))
         save(fname, out)
 
     # STL: decompose once (slow, CPU), then only the recombination is swept
@@ -91,14 +83,7 @@ def generate_all(
         out = sweep(
             stl_recombine, (t, s, r), kappas, jax.random.fold_in(base, len(methods))
         )
-        if eval:
-            resutls.update(eval_psuedo(X, out, fname, key=key))
         save("stl", out)
-
-    if eval:
-        os.makedirs(kwargs["save"], exist_ok=True)
-        with open(kwargs["save"] + "_psuedo_metrics.json", "w") as f:
-            json.dump(results, f)
 
 
 def eval_psuedo(X: Array, X_syn: Array, fname: str, *, key: PRNGKeyArray):
