@@ -16,34 +16,6 @@ from tqdm import tqdm
 from .utils import Sharding
 
 
-def _read_air(path: str) -> np.ndarray:
-    with zipfile.ZipFile(path) as z:
-        name = next(n for n in z.namelist() if n.lower() == "data/airquality.csv")
-        df = pl.read_csv(
-            io.BytesIO(z.read(name)),
-            null_values="NULL",
-            schema_overrides={"station_id": pl.String},
-        )
-    df = df.filter(
-        pl.col("station_id") == "031003"
-    )  # station filtering per existing repo
-    df = df.select(cs.all() - cs.by_index(0))  # remove first col per existing repo
-    return df.select(cs.numeric()).to_numpy().astype(np.float32)
-
-
-def _read_boiler(path: str) -> np.ndarray:
-    df = pl.read_csv(path)
-    excluded_names = {"Operating Time_Feed water", "Operating Status", "Operating Code"}
-    excluded_indices = {0, *range(16, 23)}
-    excluded_columns = {
-        column
-        for index, column in enumerate(df.columns)
-        if index in excluded_indices or column in excluded_names
-    }
-    df = df.drop([column for column in excluded_columns if column in df.columns])
-    return df.select(cs.numeric()).to_numpy().astype(np.float32)
-
-
 def _read_dodgers(path: str) -> np.ndarray:
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.lower() == "dodgers.data")
@@ -95,6 +67,77 @@ def _read_hapt(path: str) -> np.ndarray:
         name = next(n for n in z.namelist() if n.lower() == "Train/X_train.txt")
         df = pl.read_csv(io.BytesIO(z.read(name)), has_header=False, separator=" ")
     return df.select(cs.all() - cs.by_index(0)).to_numpy().astype(np.float32)
+
+
+def _read_air(path: str) -> np.ndarray:
+    selected_columns = [
+        "PM25_Concentration",
+        "PM10_Concentration",
+        "NO2_Concentration",
+        "CO_Concentration",
+        "O3_Concentration",
+        "SO2_Concentration"
+    ]
+    selected_station = "031003"
+
+    with zipfile.ZipFile(path) as z:
+        name = next(n for n in z.namelist() if n.lower() == "data/airquality.csv")
+        df = pl.read_csv(
+            io.BytesIO(z.read(name)),
+            null_values="NULL",
+            infer_schema_length=None,
+            schema_overrides={"station_id": pl.String},
+        )
+
+    df = df.filter(
+        pl.col("station_id") == selected_station
+    ).with_columns(
+        pl.col("time").str.to_datetime("%Y-%m-%d %H:%M:%S")
+    ).sort("time").select(["time"] + selected_columns)
+
+    if df.is_empty():
+        raise ValueError(f"No rows for station {selected_station}")
+    if df["time"].n_unique() != df.height:
+        raise ValueError("Duplicate timestamps for station")
+
+    # OPTIONAL: 
+    # insert the missing hourly rows (all null) so we have hourly intervals
+    # comment in if you want this regularisation, otherwise we're retaining the original observations
+    #df = df.upsample(time_column="time", every="1h")
+
+    data = df.select(selected_columns).to_numpy().astype(np.float32)
+    return data
+
+
+def _read_boiler(path: str) -> np.ndarray:
+    df = pl.read_csv(path)
+
+    selected_columns = [ # switched to a list for readability
+        "Steam Pressure", # steam pressure was excluded in the 'existing' branch but I believe it should be included. it has low correlation with main header.
+        "Steam Pressure_Main Header",
+        "outdoor temperature",
+        "Temperature_Concentrated Water",
+        "Temperature_Exhaust Gas",
+        "Volume_Feed water_delta",
+        "Temperature_Feed water",
+        "Temperature_Tube Wall",
+        "Damper Angle",
+        "Temperature_Scale",
+        "Temperature_External",
+        "Input Status"
+    ]
+
+    data = (
+        df.select(selected_columns)
+        .select(cs.numeric())
+        .to_numpy()
+        .astype(np.float32)
+    )
+
+    if not np.isfinite(data).all():
+        raise ValueError("Boiler dataset contains NaN or infinite values")
+    return data
+
 
 
 READERS = {
