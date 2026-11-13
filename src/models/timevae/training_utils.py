@@ -147,7 +147,11 @@ def train_TimeVAE(
                     "test loss": jnp.mean(jnp.array(test_loss)),
                 }
             )
-    meta["done"] = True
-    save(mgr, epochs, model, opt_state, key, train_it, **meta)
-    model = eqx.nn.inference_mode(model.decoder, True)
-    return model
+    if not meta.get("done", False):
+        meta["done"] = True
+        save(
+            mgr, epochs + 1, model, opt_state, key, train_it,
+            force=True, **meta,
+        )
+    mgr.wait_until_finished()
+    return eqx.nn.inference_mode(model, True)
