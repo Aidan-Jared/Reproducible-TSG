@@ -52,17 +52,17 @@ def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
     os.makedirs(dir, exist_ok=True)
     base = jax.random.PRNGKey(seed)
 
-    jnp.save(os.path.join(dir, f"seed_{seed}_kappas.npy"), jnp.asarray(kappas))
     methods = {
         **{n: (f, (X,)) for n, f in UNARY.items()},
         **{n: (f, (X, X_syn)) for n, f in BINARY.items()},
     }
 
-    def save(name, arr):
-        jnp.save(
-            os.path.join(dir, f"{name}_seed_{seed}.npy"),
-            jnp.asarray(arr),
-        )
+    def save(name, arr, kappas):
+        for i in range(arr.shape[0]):
+            jnp.save(
+                os.path.join(dir, f"{name}_k_{kappas[i].item()}_seed_{seed}.npy"),
+                jnp.asarray(arr[i]),
+            )
 
     for j, (name, (fn, args)) in enumerate(methods.items()):
         fname = f"{name}_{model}" if name in BINARY else name
@@ -74,7 +74,7 @@ def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
         except Exception as e:  # not traceable (wavelet, etc.)
             ks = jax.random.split(key, len(kappas))
             out = jnp.stack([fn(*args, float(k), key=kk) for k, kk in zip(kappas, ks)])
-        save(fname, out)
+        save(fname, out, kappas)
 
     # STL: decompose once (slow, CPU), then only the recombination is swept
     stl_path = os.path.join(dir, "stl.npy")
@@ -83,7 +83,7 @@ def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
         out = sweep(
             stl_recombine, (t, s, r), kappas, jax.random.fold_in(base, len(methods))
         )
-        save("stl", out)
+        save("stl", out, kappas)
 
 
 def eval_psuedo(X: Array, X_syn: Array, fname: str, *, key: PRNGKeyArray):

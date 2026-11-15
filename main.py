@@ -102,12 +102,21 @@ def main(cfg: DictConfig):
             cfg.dataset.root, "ori", cfg.dataset.name, f"{cfg.dataset.name}_train.npy"
         )
         X = jnp.load(data_dir)
-        syn_dir = os.path.join(
-            cfg.dataset.root,
-            "syn",
-            cfg.dataset.name,
-            f"{cfg.model.name}_*.npy",
-        )
+        if cfg.evaluate.kappa is None:
+            syn_dir = os.path.join(
+                cfg.dataset.root,
+                "syn",
+                cfg.dataset.name,
+                f"{cfg.model.name}_*.npy",
+            )
+        else:
+            syn_dir = os.path.join(
+                cfg.dataset.root,
+                "syn",
+                cfg.dataset.name,
+                "pseudo",
+                f"{cfg.model.name}_k_{cfg.evaluate.kapps}_*.npy",
+            )
         X_syn = load_npy_glob(syn_dir)
         results = evaluate(X, X_syn, seed=cfg.seed, **cfg.mode)
 
