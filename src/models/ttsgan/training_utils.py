@@ -372,7 +372,12 @@ def train_TTSGAN(
             )
             d_losses = []
             g_losses = []
-    meta["done"] = True
-    save(mgr, epochs, (gen, disc), (g_opt_state, d_opt_state), key, train_it, **meta)
+    if not meta.get("done", False):
+        meta["done"] = True
+        save(
+            mgr, epochs + 1, (gen, disc), (g_opt_state, d_opt_state),
+            key, train_it, force=True, **meta,
+        )
+    mgr.wait_until_finished()
     gen = eqx.nn.inference_mode(gen, True)
     return gen

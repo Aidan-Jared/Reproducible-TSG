@@ -191,7 +191,7 @@ class Discriminator(eqx.Module):
         self.encoder = Encoder(
             depth,
             emb_size=emb_size,
-            drop_p=0.5,
+            drop_p=kwargs.pop("attn_drop", 0.5),
             key=k2,
             **kwargs,
         )
