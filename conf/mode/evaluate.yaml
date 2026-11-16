@@ -3,3 +3,4 @@ metrics: [discriminative_score, predictive_score, FID, MDD, ACD, SD, KD, ED, DTW
 runs: 5
 image_dir: data/results/${dataset.name}/${hydra:runtime.choices.model}/
 kappa: None
+root: ./results
