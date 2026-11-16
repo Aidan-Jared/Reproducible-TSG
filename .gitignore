@@ -22,3 +22,7 @@ outputs/
 multirun/
 checkpoints/
 multirun/
+
+# Preserve generated stock-short results and timing records
+!results/stock_short/*/*.npy
+!results/stock_short/*/*_metrics.json
