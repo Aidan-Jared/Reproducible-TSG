@@ -1,3 +1,9 @@
+"""
+data.py: handles dataset loading and preparation for time-series models. 
+To do this, it provides dataset-specific readers for parsing raw data, preprocessing routines for creating time-series windows, 
+and grain-based data loading. 
+"""
+
 import gzip
 import io
 import os
@@ -15,8 +21,22 @@ from tqdm import tqdm
 
 from .utils import Sharding
 
+"""
+RAW FILE READERS: 
+each function / reader takes the path to a raw download and returns a float32 array of 
+shape (time, features). Readers handle format quirks (zip/gzip/arff) and select only the 
+columns that should be modelled.
+"""
 
 def _read_dodgers(path: str) -> np.ndarray:
+    """Reads / interpolates Dodgers Loop dataset.
+    
+    Args:
+        path: Path to the compressed dataset file.
+ 
+    Returns:
+        Array containing the interpolated traffic count observations.
+    """
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.lower() == "dodgers.data")
         df = pl.read_csv(io.BytesIO(z.read(name)), has_header=False)
@@ -37,16 +57,19 @@ def _read_dodgers(path: str) -> np.ndarray:
 
 
 def _read_stock(path: str) -> np.ndarray:
+    """Reads numeric features from a stock market dataset."""
     return pl.read_csv(path).select(cs.numeric()).to_numpy().astype(np.float32)
 
 
 def _read_exchange(path: str) -> np.ndarray:
+    """Reads the compressed exchange rate dataset."""
     with gzip.open(path, "rb") as f:
         df = pl.read_csv(io.BytesIO(f.read()), has_header=False)
     return df.to_numpy().astype(np.float32)
 
 
 def _read_energy(path: str) -> np.ndarray:
+    """Reads numeric features from the household energy dataset."""
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.endswith("energydata_complete.csv"))
         df = pl.read_csv(io.BytesIO(z.read(name)))
@@ -54,6 +77,7 @@ def _read_energy(path: str) -> np.ndarray:
 
 
 def _read_eeg(path: str) -> np.ndarray:
+    """Reads EEG measurements, excluding the eye detection target."""
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.lower().endswith(".arff"))
         text = z.read(name).decode("utf-8")
@@ -63,6 +87,7 @@ def _read_eeg(path: str) -> np.ndarray:
 
 
 def _read_hapt(path: str) -> np.ndarray:
+    """Read HAPT sensor measurements, excluding the first column."""
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.lower() == "Train/X_train.txt")
         df = pl.read_csv(io.BytesIO(z.read(name)), has_header=False, separator=" ")
@@ -70,6 +95,7 @@ def _read_hapt(path: str) -> np.ndarray:
 
 
 def _read_air(path: str) -> np.ndarray:
+    """Reads selected air quality measurements from a monitoring station."""
     selected_columns = [
         "PM25_Concentration",
         "PM10_Concentration",
@@ -110,6 +136,10 @@ def _read_air(path: str) -> np.ndarray:
 
 
 def _read_boiler(path: str) -> np.ndarray:
+    """Reads selected boiler measurements and validate their values.
+
+    Raises:
+        ValueError: If the dataset contains non-finite values."""
     df = pl.read_csv(path)
 
     selected_columns = [ # switched to a list for readability
@@ -163,7 +193,24 @@ def prepare_dataset(
     valid_frac: float,
     drop_nonfinite: bool = False, # True: raise on inf, nan-safe scaling, drop non-finite windows. False: original behaviour
 ) -> None:
-    """Create train, validation, and test window subsets."""
+    """Create train, validation, and test window subsets.
+ 
+    Args:
+        name: Dataset identifier used to select the reader and name output files.
+        root: Root directory containing raw and processed datasets.
+        url: URL of the original dataset.
+        seq_length: Number of time steps in each sliding window.
+        train_frac: Fraction of observations allocated to training.
+        valid_frac: Fraction of observations allocated to validation.
+        drop_nonfinite: Whether to reject infinite values and discard windows
+            containing NaN values.
+ 
+    Raises:
+        ValueError: If a feature contains only NaN values in the full series
+            or has no finite observations in the training subset.
+        ValueError: If the series contains infinite values and
+            ``drop_nonfinite`` is enabled.
+    """
 
     raw_path = os.path.join(root, "raw", os.path.basename(url))
 
@@ -184,14 +231,13 @@ def prepare_dataset(
         "test": series[valid_end:],
     }
 
+    """Scale everything on the training dataset."""
     if drop_nonfinite:
         if not np.isfinite(portions["train"]).any(axis=0).all():
             raise ValueError("A training feature has no finite observations")
-        """Scale everything on the training dataset."""
         lo = np.nanmin(portions["train"], axis=0)
         hi = np.nanmax(portions["train"], axis=0)
     else: 
-        """Scale everything on the training dataset."""
         lo = (portions["train"].min(axis=0))
         hi = (portions["train"].max(axis=0))
 
@@ -221,6 +267,11 @@ def prepare_dataset(
 
 
 class Dataset(grain.sources.RandomAccessDataSource):
+    """Random-access dataset for time-series samples.
+ 
+    Loads a preprocessed dataset split and its associated scaling parameters,
+    or accepts an existing array of samples.
+    """
     def __init__(
         self,
         data: jnp.ndarray | None = None,
@@ -318,6 +369,17 @@ def dataloader(
     repeat: bool = False,
     shard: Sharding | None = None,
 ):
+    """
+    Creates Grain data pipeline for batching and device placement. 
+ 
+        Args: 
+            source: Dataset to iterate over.
+            num_epochs: Number of passes when `repeat` is True (None = repeat forever).
+            batch_size: Samples per batch; a trailing partial batch is dropped.
+            seed: Shuffle seed; None disables shuffling.
+            repeat: Whether to loop over the data.
+            shard: Device sharding for batches; defaults to `Sharding()`.
+    """
     if shard is None:
         shard = Sharding()
     ds = grain.MapDataset.source(source)
@@ -335,6 +397,6 @@ def dataloader(
 def load_syn_data(
     name: str,
     seed: int,
-) -> Dataset:
+) -> Dataset: # Load pre-generated synthetic samples for 'name' and a given seed
     path = f"./data/syn/{name}_seed_{seed}.npy"
     return Dataset(data=jnp.load(path))
