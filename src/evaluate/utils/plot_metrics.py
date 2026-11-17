@@ -1,3 +1,8 @@
+"""
+plot_metrics.py: provides visualisations for comparing real and synthetic time-series data.
+Includes PCA, t-SNE, distribution and alpha-precision plots.
+"""
+
 import os
 
 import matplotlib.pyplot as plt
@@ -9,7 +14,7 @@ from scipy.stats import gaussian_kde
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
-C_REAL, C_SYN = "C0", "C1"
+C_REAL, C_SYN = "C0", "C1" # consistent colours
 
 plt.rcParams.update(
     {
@@ -23,11 +28,31 @@ plt.rcParams.update(
 
 
 def _subsample(X, n_max, key):
+    """Randomly subsample a dataset without replacement.
+
+    Args:
+        X: Input dataset.
+        n_max: Maximum number of samples to select.
+        key: JAX random key.
+
+    Returns:
+        Randomly selected samples.
+    """
     idx = jr.choice(key, X.shape[0], shape=(min(n_max, X.shape[0]),), replace=False)
     return X[idx]
 
 
 def _save(fig, out_dir, name):
+    """Save a figure as PDF and PNG.
+
+    Args:
+        fig: Matplotlib figure.
+        out_dir: Directory in which to save the figure.
+        name: Output PDF filename.
+
+    Returns:
+        Path to the saved PDF file.
+    """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, name)
     fig.savefig(path, bbox_inches="tight")
@@ -37,6 +62,17 @@ def _save(fig, out_dir, name):
 
 
 def _scatter(ax, res, n_real, title, xlabel="", ylabel="", err=None):
+    """Plot real and synthetic embeddings.
+
+    Args:
+        ax: Matplotlib axes.
+        res: Combined real and synthetic two-dimensional embeddings.
+        n_real: Number of real embeddings.
+        title: Plot title.
+        xlabel: X-axis label.
+        ylabel: Y-axis label.
+        err: Optional standard deviations for synthetic embedding coordinates.
+    """
     # err: (n_syn, 2) std in x/y for the generated points
     if err is not None:
         syn_xy = res[n_real:]
@@ -74,6 +110,22 @@ def tsne_plot(
     summary: str = "flatten",
     show_err: bool = True,
 ):
+    """Visualise real and synthetic data using PCA and t-SNE.
+
+    Args:
+        X: Real time-series data.
+        X_syn: Synthetic time-series datasets.
+        seed: Random seed for subsampling and t-SNE.
+        out_dir: Directory to save the plot to.
+        n_max: Maximum number of samples to use from each dataset.
+        perplexity: t-SNE perplexity parameter.
+        summary: Representation used for dimensionality reduction.
+            "flatten" preserves temporal and feature information, while "feature_mean" averages across features at each time step.
+        show_err: Whether to display standard deviations across synthetic datasets.
+
+    Returns:
+        Path to figure.
+    """
     key = jr.PRNGKey(seed)
     real, syn = (
         _subsample(X, n_max, key),
@@ -139,6 +191,17 @@ def tsne_plot(
 def distribution(
     X, X_syn, seed: int, out_dir: str, n_max: int = 1000, value_range=(0, 1)
 ):
+    """Compare real and synthetic value distributions using KDE plots.
+
+    Args:
+        seed: Random seed for subsampling.
+        n_max: Maximum number of samples to use from each dataset.
+        value_range: Range over which to evaluate the density estimates.
+            If None, the range is determined from the observed data.
+
+    Returns:
+        Path to figure.
+    """
     key = jr.PRNGKey(seed)
     # rng = np.random.default_rng(seed)
     real = _subsample(X, n_max, key).ravel()  # all values, not per-sample means
@@ -173,6 +236,16 @@ def distribution(
 
 
 def alpha_p(results: dict, seed: int, out_dir: str, label: str = "Generated"):
+    """Plot alpha-precision and beta-coverage curves.
+
+    Args:
+        results: Evaluation results containing alpha values, precision and coverage curves, and their standard deviations.
+        seed: Evaluation seed used in the output filename.
+        label: Label for the synthetic data.
+
+    Returns:
+        Path to figure.
+    """
     alphas = np.asarray(results["alphas"])
     panels = [
         ("alpha_p_c", r"$\alpha$-precision", r"$\alpha$", r"$P_\alpha$"),

@@ -1,3 +1,8 @@
+"""
+feature_based_metrics.py: Provides autocorrelation, marginal distribution (histogram), autocorrelation
+function, skewness and kurtosis comparisons between real data X and synthetic data X_syn.
+"""
+
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array
@@ -6,12 +11,31 @@ from .utils import _center, _kur, _skew
 
 
 def _bit_length(x: int):
+    """Calculate bit length of a non-negative integer.
+
+    Args:
+        x: integer value.
+
+    Returns:
+        Bit length of the absolute value of x.
+    """
     x = jnp.asarray(x)
     nbits = jnp.iinfo(jnp.dtype(x)).bits
     return nbits - jax.lax.clz(jnp.abs(x))
 
 
 def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
+    """Compare the autocorrelation of real and synthetic data.
+ 
+    Args:
+        X: Real data.
+        X_syn: Synthetic data.
+        max_lag: Largest lag to include (starting at lag 0 and capped at the sequence length).
+ 
+    Returns:
+        Mean squared difference between the real and synthetic autocorrelations across the
+        included lags and features.
+    """
     max_lag = min(max_lag, X.shape[1])
 
     def _auto(x: Array):
@@ -32,6 +56,14 @@ def _histoLoss(
     X_syn: Array,
     n_bins: int = 50,
 ) -> Array:
+    """Compare the marginal distributions of real and synthetic data using histogram densities.
+    
+    Args:
+        n_bins: number of histogram bins.
+
+    Returns: 
+        Mean absolute difference between the histogram densities.
+    """
     def _hist(x, n_bins):
         a = x.min()
         b = x.max()
@@ -67,17 +99,30 @@ def _histoLoss(
 
     for i in range(X_syn.shape[2]):
         for j in range(X_syn.shape[1]):
-            x_ji = X[:, j, i].reshape(-1, 1)
+            x_ji = X_syn[:, j, i].reshape(-1, 1) # edited from 'X' to 'X_syn' here
             den, _ = _hist_jit(x_ji, n_bins=len(densities[i][j]))
             loss.append(jnp.abs(den - densities[i][j]).mean(0))
     return jnp.stack(loss).mean()
 
 
 def mdd(X: Array, X_syn: Array, n_bins: int = 50) -> Array:
+    """Marginal distribution difference between real and synthetic data using histogram densities.
+    
+    Returns:
+        Mean absolute difference between the real and synthetic marginal histogram densities.
+    """
     return _histoLoss(X[:, 1:, :], X_syn[:, 1:, :], n_bins=n_bins)
 
 
 def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
+    """Autocorrelation difference between real and synthetic data.
+
+    Args:
+        max_lag: Number of lags to include, starting at lag 0 (capped at the sequence length).
+
+    Returns:
+        Mean of the synthetic minus real autocorrelation values across the included lags and features.
+    """
     def _acf(x: Array, max_lag: int):
         x = _center(x)
         std = jnp.var(x, axis=(0, 1))
@@ -103,12 +148,14 @@ def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
 
 
 def sd(X, X_syn) -> Array:
+    """Skewness difference between real and synthetic data."""
     skew_real = _skew(X)
     skew_syn = _skew(X_syn)
     return jnp.mean(skew_syn - skew_real)
 
 
 def kd(X: Array, X_syn: Array) -> Array:
+    """Kurtosis difference between real and synthetic data."""
     kur_real = _kur(X)
     kur_syn = _kur(X_syn)
     return jnp.mean(kur_syn - kur_real)

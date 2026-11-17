@@ -1,3 +1,9 @@
+"""
+model_based_metrics.py: Provides model-based metrics for evaluating synthetic
+time-series data, including discriminative and predictive scores, Fréchet distance between TS2Vec embedding 
+distributions, and alpha-precision and beta-coverage.
+"""
+
 from collections.abc import Callable
 from functools import partial
 
@@ -11,6 +17,16 @@ from .ts2vec import build_TS2Vec, encode_TS2Vec, train_TS2Vec
 
 # @partial(jax.jit, static_argnames="k")
 def _knn(q: Array, x: Array, k: int) -> tuple[Array, Array]:
+    """Find the k nearest neighbours of each query in a dataset.
+
+    Args:
+        q: Query embeddings.
+        x: Dataset embeddings.
+        k: Number of nearest neighbours to return.
+
+    Returns:
+        Tuple containing the nearest-neighbour distances and indices.
+    """
     q2 = jnp.sum(q**2, axis=1, keepdims=True)
     x2 = jnp.sum(x**2, axis=1)[None, :]
     d = jnp.maximum(q2 + x2 - 2.0 * (q @ x.T), 0.0)
@@ -28,7 +44,25 @@ def alpha_p(
     Array,
     Array,
 ]:
-    emb_center = jnp.mean(X, axis=0)
+    """Calculate alpha-precision, beta-coverage, and authenticity.
+
+    Evaluates the quality and coverage of synthetic embeddings relative to
+    the distribution of real embeddings.
+
+    Args:
+        X: Real data embeddings.
+        X_syn: Synthetic data embeddings.
+
+    Returns:
+        Tuple containing:
+            - Alpha values.
+            - Alpha-precision values across alpha levels.
+            - Beta-coverage values across alpha levels.
+            - Delta alpha-precision.
+            - Delta beta-coverage.
+            - Authenticity.
+    """
+    emb_center = jnp.mean(X, axis=0) # Define alpha levels and corresponding radii around the real-data centre
     alphas = jnp.linspace(0, 1, 30)
     Radii = jnp.quantile(jnp.sqrt(jnp.sum((X - emb_center) ** 2, axis=1)), alphas)
 
@@ -39,24 +73,24 @@ def alpha_p(
 
     synth_to_center = jnp.linalg.norm(X_syn - emb_center, axis=1)
 
-    real_to_real, _ = _knn(X, X, k=2)
+    real_to_real, _ = _knn(X, X, k=2) # find nearest real neighbour and nearest synthetic neighbour for each real embedding
     real_to_syn, real_to_syn_args = _knn(X, X_syn, k=1)
 
     real_to_real = real_to_real[:, 1]  # .squeeze()
     real_to_syn = real_to_syn.squeeze()
     real_to_syn_args = real_to_syn_args.squeeze()
 
-    real_synth_closets = X_syn[real_to_syn_args]
-
+    real_synth_closets = X_syn[real_to_syn_args] # distances of nearest synthetic neighbours from the synthetic centre
     real_synth_closets_d = jnp.linalg.norm(real_synth_closets - synth_center, axis=1)
 
     closets_synth_radii = jnp.quantile(real_synth_closets_d, alphas)
 
     def _radii(Radii: Array, closets_synth_radii: Array):
+        # Alpha-precision: proportion of synthetic embeddings within the real-data radius
         precision_audit_mask = synth_to_center <= Radii
-
         alpha_precision = jnp.mean(precision_audit_mask)
 
+        # Beta-coverage: proportion of real embeddings adequately represented by nearby synthetic embeddings
         beta_coverage = jnp.mean(
             (real_to_syn <= real_to_real)
             * (real_synth_closets_d <= closets_synth_radii)
@@ -82,10 +116,28 @@ def alpha_p(
 
 
 def _distribution(x: Array, axis=0) -> tuple[Array, Array]:
+    """Calculate the mean and covariance of a dataset.
+
+    Args:
+        x: Input embeddings.
+        axis: Axis along which to calculate the mean.
+
+    Returns:
+        Tuple containing the mean vector and covariance matrix.
+    """
     return x.mean(axis), jnp.cov(x, rowvar=False)
 
 
 def fid(X: Array, X_syn: Array) -> Array:
+    """Calculate the Fréchet distance between real and synthetic embeddings.
+
+    Args:
+        X: Real data embeddings.
+        X_syn: Synthetic data embeddings.
+
+    Returns:
+        Fréchet distance between the two embedding distributions.
+    """
     mu1, sigma1 = _distribution(X)
     mu2, sigma2 = _distribution(X_syn)
 
@@ -114,6 +166,19 @@ def _rnn_eval(
     *,
     key: PRNGKeyArray,
 ):
+    """Evaluate synthetic data using a recurrent neural network.
+
+    Args:
+        score_fn: Discriminative or predictive training function.
+        cell_type: Recurrent cell type.
+        runs: Number of evaluation runs.
+        iterations: Training iterations per run.
+        batch_size: Training batch size.
+        key: JAX random key.
+
+    Returns:
+        Mean and standard deviation of the evaluation scores.
+    """
     if X_syn.ndim == 3:
         X_syn = jnp.expand_dims(X_syn, 0)
     seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
@@ -161,6 +226,15 @@ def rnn_models(
     *,
     key: PRNGKeyArray,
 ) -> dict:
+    """Evaluate synthetic data using discriminative and predictive RNN models.
+
+    Args:
+        metrics: Metrics to calculate.
+
+    Returns:
+        Dictionary containing the requested evaluation scores and standard
+        deviations.
+    """
     res = {}
     if metrics is None:
         metrics = ["discriminative_score", "predictive_score"]
@@ -204,6 +278,27 @@ def ts2vec_metrics(
     *,
     key: PRNGKeyArray,
 ):
+    """Evaluate synthetic data using TS2Vec representations.
+
+    Trains TS2Vec on real data, encodes real and synthetic time series, and
+    calculates the requested embedding-based metrics.
+
+    Args:
+        runs: No. of independent TS2Vec training runs.
+        batch_size: Training batch size and encoding batch size.
+        lr: Learning rate.
+        output_dims: TS2Vec representation dimension.
+        depth: TS2Vec encoder depth.
+        n_epochs: Number of training epochs.
+        n_iters: Number of training iterations.
+        temporal_unit: Minimum temporal unit used by TS2Vec.
+        max_train_length: Maximum training sequence length.
+        key: JAX random key.
+
+    Returns:
+        Dictionary containing the requested metrics and their standard
+        deviations.
+    """
     results = {}
     if metrics is None:
         metrics = ["alpha_p", "FID"]

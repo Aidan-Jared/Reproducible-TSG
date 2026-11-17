@@ -1,3 +1,8 @@
+"""
+distance_based_metrics.py: handles evaluation metrics for distance. 
+Provides Euclidean distance, average cosine similarity, and mean dynamic time warping distance.
+"""
+
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array
@@ -6,6 +11,15 @@ from .utils import _kur, _skew
 
 
 def ed(X: Array, X_syn: Array) -> Array:
+    """Calculate the mean Euclidean distance between real and synthetic series.
+
+    Args:
+        X: Real time-series data.
+        X_syn: Synthetic time-series data.
+
+    Returns:
+        Mean Euclidean distance between real and synthetic data.
+    """
     n_sample = X.shape[0]
     n_series = X.shape[2]
     distance_eu = []
@@ -26,6 +40,7 @@ def ed(X: Array, X_syn: Array) -> Array:
 
 
 def _ts_features(x: Array):
+    """Extract statistical features from a multivariate time series."""
     # (skew, kurt) = _skew(x), _kur(x)
 
     return jnp.concatenate(
@@ -42,6 +57,7 @@ def _ts_features(x: Array):
 
 
 def acs(X: Array, X_syn: Array):
+    """Calculates average cosine similarity."""
     F = jax.vmap(_ts_features, in_axes=(0))(jnp.stack((X, X_syn), axis=0))
     return jnp.mean(
         F[0] @ F[1].T / (jnp.linalg.norm(F[0]) * jnp.linalg.norm(F[1]))
@@ -49,6 +65,7 @@ def acs(X: Array, X_syn: Array):
 
 
 def dtw(X, X_syn):
+    """Calculates mean dynamic time warping distance."""
     def _dtw(s1: Array, s2: Array, window=None, penalty=0.0):
         s1 = s1.reshape(s1.shape[0], -1)
         s2 = s2.reshape(s2.shape[0], -1)
