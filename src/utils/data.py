@@ -73,7 +73,12 @@ def _read_energy(path: str) -> np.ndarray:
     with zipfile.ZipFile(path) as z:
         name = next(n for n in z.namelist() if n.endswith("energydata_complete.csv"))
         df = pl.read_csv(io.BytesIO(z.read(name)))
-    return df.select(cs.numeric()).to_numpy().astype(np.float32)
+    df = df.drop("date")
+    return df.select([
+        (pl.col(column).str.strip_chars() if dtype == pl.String
+         else pl.col(column)).cast(pl.Float32, strict=True)
+        for column, dtype in df.schema.items()
+    ]).to_numpy()
 
 
 def _read_eeg(path: str) -> np.ndarray:
