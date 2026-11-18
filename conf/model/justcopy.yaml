@@ -1,0 +1,2 @@
+_target_: src.models.timegan.train_justcopy
+name: justcopy
