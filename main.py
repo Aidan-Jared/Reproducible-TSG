@@ -101,7 +101,7 @@ def main(cfg: DictConfig):
 
         # time sample generation
         start = time()
-        syn_data = generate(model, train_ds._data, key=subkey2)
+        syn_data = generate(model, train_ds._data, key=subkey2,  batch_size=cfg.model.get("gen_batch_size"),)
         end = time()
 
         gen_time = end - start

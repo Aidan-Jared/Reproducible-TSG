@@ -182,7 +182,14 @@ def _step(model, z: Array, key: PRNGKeyArray) -> Array:
     return model(z, key=key)
 
 
-def generate(model, data: Array, *, key: PRNGKeyArray) -> Array:
+def generate(model, data: Array, *, key: PRNGKeyArray, batch_size: int | None = None) -> Array:
     z = model.noise(key, data.shape[0])
-    syn_data = _step(model, z, key)
+    if batch_size is None:
+        syn_data = _step(model, z, key)
+    else:
+        batches = []
+        for i in range(0, z.shape[0], batch_size):
+            batches.append(_step(model, z[i: i + batch_size], key))
+        syn_data = jnp.concatenate(batches, axis=0)
+
     return syn_data
