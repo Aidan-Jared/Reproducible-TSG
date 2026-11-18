@@ -31,7 +31,9 @@ def save(
         force=force,
         args=ocp.args.Composite(
             state=ocp.args.StandardSave(
-                eqx.filter(dict(models=models, opt=opt, key=key), eqx.is_array)
+                eqx.filter(
+                    kwargs.update(dict(models=models, opt=opt, key=key)), eqx.is_array
+                )
             ),
             meta=ocp.args.JsonSave(dict(done=done, **kwargs)),
             data=CheckpointSave(it),

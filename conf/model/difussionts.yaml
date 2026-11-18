@@ -1,0 +1,25 @@
+_target_: src.models.train_diffusionTS
+name: DiffusionTS
+n_layer_enc: 2
+n_layer_dec: 2
+d_model: 64
+max_iter: 50000
+timesteps: 500
+n_heads: 4
+mlp_times: 4
+attn_pd: 0.0
+resid_pd: 0.0
+conv_params: [1, 0]
+lr: 0.00001
+min_lr: 0.00001
+grad_acumulate: 2
+ema_decay:0.995
+update_interval:10
+factor:0.5
+patience:2000
+threshold:0.1
+warmup: 500
+batch_size: 64
+
+checkpoint:
+  every: 1

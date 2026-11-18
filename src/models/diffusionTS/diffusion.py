@@ -1,3 +1,4 @@
+from equinox.nn import inference_mode
 from collections.abc import Callable
 
 import equinox as eqx
@@ -669,7 +670,7 @@ class Transformer(eqx.Module):
         return_res: bool = False,
         *,
         key: PRNGKeyArray,
-    ):
+    ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
         keys = jax.random.split(key)
         emb = self.emb(x, key=keys[0])
 
@@ -695,3 +696,144 @@ class Transformer(eqx.Module):
             return trend, season_error, res - res_m
 
         return trend, season_error + res - res_m
+
+
+class DiffusionTS(eqx.Module):
+    model: Transformer
+    seq_len: int = eqx.field(static=True)
+    in_channels: int = eqx.field(static=True)
+    alphas_cumprod: Array = eqx.field(static=True)
+    alphas_cumprod_minus_1_sqrt: Array = eqx.field(static=True)
+    timesteps: int = eqx.field(static=True)
+    loss_weight: Array = eqx.field(static=True)
+    inference: bool = eqx.field(static=True)
+    sqrt_r_alphas_cumprod: Array = eqx.field(static=True)
+    sqrt_r1_alphas_cumprod: Array = eqx.field(static=True)
+
+    def __init__(
+        self,
+        seq_len: int,
+        feat_size: int,
+        n_layer_enc: int = 3,
+        n_layer_dec: int = 6,
+        timesteps: int = 1000,
+        d_model: int = 1024,
+        n_heads: int = 4,
+        attn_p: float = 0.1,
+        resid_p: float = 0.1,
+        mlp_times: int = 4,
+        conv_params: list | None = None,
+        *,
+        key: PRNGKeyArray,
+        **kwargs,
+    ):
+        self.seq_len = feat_size
+        self.in_channels = seq_len
+        self.model = Transformer(
+            n_feat=feat_size,
+            n_channel=seq_len,
+            n_layer_enc=n_layer_enc,
+            n_layer_dec=n_layer_dec,
+            n_embd=d_model,
+            n_heads=n_heads,
+            attn_p=attn_p,
+            resid_p=resid_p,
+            mlp_times=mlp_times,
+            max_len=seq_len,
+            conv_params=conv_params,
+            key=key,
+            **kwargs,
+        )
+
+        betas = cosine_beta(timesteps)
+
+        alphas = 1.0 - betas
+        self.alphas_cumprod = jnp.cumprod(alphas, axis=0)
+        self.alphas_cumprod_minus_1_sqrt = jnp.sqrt(1.0 - self.alphas_cumprod)
+
+        cumprod_prev = jnp.pad(self.alphas_cumprod[:-1], (1, 0), constant_values=1.0)
+
+        self.posterior_var = betas * (1 - cumprod_prev) / (1.0 - self.alphas_cumprod)
+        self.posterior_mean_coef1 = (
+            betas * jnp.sqrt(cumprod_prev) / (1.0 - self.alphas_cumprod)
+        )
+        self.posterior_mean_coef2 = (
+            (1.0 - cumprod_prev) * jnp.sqrt(alphas) / (1.0 - self.alphas_cumprod)
+        )
+
+        self.timesteps = timesteps
+        self.loss_weight = (
+            jnp.sqrt(alphas) * jnp.sqrt(1.0 - self.alphas_cumprod) / betas / 100
+        )
+        self.inference = False
+
+    def extract(self, a: Array, t: Array, shape):
+        n = t.shape[0]
+        out = jnp.take_along_axis(a, t, axis=-1)
+        return jnp.reshape(out, (n, *((1,) * (len(shape) - 1))))
+
+    def q_sample(self, key: PRNGKeyArray, x: Array) -> tuple[Array, Array]:
+        n = x.shape[0]
+        k1, k2 = jax.random.split(key)
+        t = jax.random.randint(k1, (n,), 0, self.timesteps, dtype=jnp.float32)
+        noise = jax.random.normal(k2, x.shape)
+        return (
+            self.extract(self.alphas_cumprod, t, x.shape) * x
+            + self.extract(self.alphas_cumprod_minus_1_sqrt, t, x.shape) * noise
+        ), t
+
+    def noise(self, key: PRNGKeyArray, n: int):
+        return jax.random.normal(key, (n, self.seq_len, self.in_channels))
+
+    def generate(self, carry: tuple[Array, PRNGKeyArray, int], t: Array):
+        (x, key, iter) = carry
+        key = jax.random.fold_in(key, iter)
+
+        trend, season = self.model(x, t, key=key)
+
+        # pred_noise = (self.extract(self.sqrt_r_alphas_cumprod, t, x.shape) * x - x_start) / self.extract(self.sqrt_r1_alphas_cumprod, t, x.shape)
+        x_start = jnp.clip(trend + season, -1.0, 1.0)
+
+        posterior_mean = (
+            self.extract(self.posterior_mean_coef1, t, x.shape) * x_start
+            + self.extract(self.posterior_mean_coef2, t, x.shape) * x
+        )
+        # posterior_var = self.extract(self.posterior_var, t, x.shape)
+        clip_var = self.extract(
+            jnp.log(jnp.clip(self.posterior_var, min=1e-20)), t, x.shape
+        )
+
+        noise = jax.lax.cond(
+            t == 0,
+            lambda k: jnp.zeros_like(x),
+            lambda k: jax.random.normal(k, x.shape, dtype=jnp.float32),
+            key,
+        )
+
+        pred = posterior_mean + jnp.exp(0.5 + clip_var) * noise
+
+        return (pred, key, iter + 1), None
+
+    def __call__(
+        self,
+        x: Array,
+        t: Array | None = None,
+        return_res: bool = False,
+        *,
+        key: PRNGKeyArray,
+    ) -> tuple[Array, Array] | tuple[Array, Array, Array] | Array:
+        if not self.inference and t is not None:
+            return self.model(x, t, return_res, key=key)
+        else:
+            t = jnp.arange(self.timesteps, 0)
+            (x, _, _), _ = jax.lax.scan(self.generate, (x, key, 0), t)
+            return x
+
+
+def cosine_beta(timesteps: int, s: float = 0.008) -> Array:
+    steps = timesteps + 1
+    x = jnp.linspace(0, timesteps, steps, dtype=jnp.float32)
+    alphas_cumprod = jnp.cos(((x / timesteps) + s) / (1 + s) * jnp.pi * 0.5) ** 2
+    alphas_cumprod /= alphas_cumprod[0]
+    betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
+    return jnp.clip(betas, 0, 0.999)
