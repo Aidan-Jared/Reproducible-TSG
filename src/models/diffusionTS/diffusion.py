@@ -1,4 +1,4 @@
-from equinox.nn import inference_mode
+import math
 from collections.abc import Callable
 
 import equinox as eqx
@@ -55,10 +55,10 @@ class TrendBlock(eqx.Module):
 
     def __call__(self, x: Array) -> Array:
         x = self.conv1(x)
-        x = jnp.transpose(self.act(x), (0, 1))
-        x = jnp.transpose(self.conv2(x), (0, 1))
-        trend_vals = jnp.matmul(jnp.transpose(x, (0, 1)), self.poly_space)
-        return jnp.transpose(trend_vals, (0, 1))
+        x = self.act(x).T
+        x = self.conv2(x)  # .T
+        trend_vals = jnp.matmul(x, self.poly_space)
+        return trend_vals.T
 
 
 class MovingBlock(eqx.Module):
@@ -84,19 +84,16 @@ class FourierLayer(eqx.Module):
         self.low_freq = low_freq
         self.factor = factor
 
-    def topk(self, x_freq: Array) -> tuple[Array, tuple[Array, Array, Array]]:
+    def topk(self, x_freq: Array) -> tuple[Array, tuple[Array, Array]]:
         l = x_freq.shape[0]
-        topk = int(self.factor * jnp.log(l))
-        values, idx = jnp.top_k(
-            jnp.abs(x_freq), topk, axis=0, mode="largest", sorted=True
-        )
-        mesh_a, mesh_b = jnp.meshgrid(jnp.arange(x_freq.shape[1]), indexing="j")
+        topk = int(self.factor * math.log(l))
+        _, idx = jnp.top_k(jnp.abs(x_freq), topk, axis=0, mode="largest", sorted=True)
 
-        idx = (jnp.expand_dims(mesh_a, 0), idx, jnp.expand_dims(mesh_b, 0))
+        col_idx = jnp.arange(x_freq.shape[1])[None, :]
 
-        x_freq = x_freq[idx]
+        x_freq = x_freq[idx, col_idx]
 
-        return x_freq, idx
+        return x_freq, (idx, col_idx)
 
     def extrapolate(self, x_freq: Array, f: Array, t: int) -> Array:
         x_freq = jnp.concatenate([x_freq, x_freq.conj()], axis=0)
@@ -178,7 +175,7 @@ class FullAttention(eqx.Module):
     resid_drop: nn.Dropout
     proj: nn.Linear
     n_head: int = eqx.field(static=True)
-    inference: bool = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -207,27 +204,36 @@ class FullAttention(eqx.Module):
         T, C = x.shape
 
         k = jnp.transpose(
-            jnp.reshape(self.key(x), shape=(T, self.n_head, C // self.n_head)), (0, 1)
+            jnp.reshape(
+                jax.vmap(self.key)(x), shape=(T, self.n_head, C // self.n_head)
+            ),
+            (1, 0, 2),
         )
         q = jnp.transpose(
-            jnp.reshape(self.query(x), shape=(T, self.n_head, C // self.n_head)), (0, 1)
+            jnp.reshape(
+                jax.vmap(self.query)(x), shape=(T, self.n_head, C // self.n_head)
+            ),
+            (1, 0, 2),
         )
         v = jnp.transpose(
-            jnp.reshape(self.value(x), shape=(T, self.n_head, C // self.n_head)), (0, 1)
+            jnp.reshape(
+                jax.vmap(self.value)(x), shape=(T, self.n_head, C // self.n_head)
+            ),
+            (1, 0, 2),
         )
 
-        att = q @ jnp.transpose(k, (-2, -1)) * (1.0 / jnp.sqrt(k.shape[-1]))
+        att = q @ jnp.transpose(k, (0, 2, 1)) * (1.0 / jnp.sqrt(k.shape[-1]))
 
         att = jax.nn.softmax(att, axis=-1)
 
-        att = self.attn_drop(x, key=k1, inference=self.inference)
+        att = self.attn_drop(att, key=k1, inference=self.inference)
 
         y = att @ v
 
-        y = jnp.reshape(jnp.transpose(y, (0, 2)), (T, C))
+        y = jnp.reshape(jnp.transpose(y, (1, 0, 2)), (T, C))
         att = att.mean(0, keepdims=False)
 
-        y = self.resid_drop(self.proj(y), key=k2, inference=self.inference)
+        y = self.resid_drop(jax.vmap(self.proj)(y), key=k2, inference=self.inference)
 
         return y, att
 
@@ -240,7 +246,7 @@ class CrossAttention(eqx.Module):
     resid_drop: nn.Dropout
     proj: nn.Linear
     n_head: int = eqx.field(static=True)
-    inference: bool = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -275,31 +281,36 @@ class CrossAttention(eqx.Module):
 
         k = jnp.transpose(
             jnp.reshape(
-                self.key(encoder_output), shape=(T_E, self.n_head, C // self.n_head)
+                jax.vmap(self.key)(encoder_output),
+                shape=(T_E, self.n_head, C // self.n_head),
             ),
-            (0, 1),
+            (1, 0, 2),
         )
         q = jnp.transpose(
-            jnp.reshape(self.query(x), shape=(T, self.n_head, C // self.n_head)), (0, 1)
+            jnp.reshape(
+                jax.vmap(self.query)(x), shape=(T, self.n_head, C // self.n_head)
+            ),
+            (1, 0, 2),
         )
         v = jnp.transpose(
             jnp.reshape(
-                self.value(encoder_output), shape=(T_E, self.n_head, C // self.n_head)
+                jax.vmap(self.value)(encoder_output),
+                shape=(T_E, self.n_head, C // self.n_head),
             ),
-            (0, 1),
+            (1, 0, 2),
         )
-        att = q @ jnp.transpose(k, (-2, -1)) * (1.0 / jnp.sqrt(k.shape[-1]))
+        att = q @ jnp.transpose(k, (0, 2, 1)) * (1.0 / jnp.sqrt(k.shape[-1]))
 
         att = jax.nn.softmax(att, axis=-1)
 
-        att = self.attn_drop(x, key=k1, inference=self.inference)
+        att = self.attn_drop(att, key=k1, inference=self.inference)
 
         y = att @ v
 
-        y = jnp.reshape(jnp.transpose(y, (0, 2)), (T, C))
+        y = jnp.reshape(jnp.transpose(y, (1, 0, 2)), (T, C))
         att = att.mean(0, keepdims=False)
 
-        y = self.resid_drop(self.proj(y), key=k2, inference=self.inference)
+        y = self.resid_drop(jax.vmap(self.proj)(y), key=k2, inference=self.inference)
 
         return y, att
 
@@ -325,7 +336,7 @@ class EncoderBlock(eqx.Module):
         keys = jax.random.split(key, 4)
         self.ln1 = AdaLayerNorm(n_emb, key=keys[0])
 
-        self.ln2 = nn.LayerNorm(n_emb)
+        self.ln2 = nn.LayerNorm(n_emb, use_weight=True, use_bias=True)
 
         self.attn = FullAttention(n_emb, n_head, attn_p, resid_p, key=keys[1])
 
@@ -346,10 +357,10 @@ class EncoderBlock(eqx.Module):
         a, att = self.attn(x, key=k1)
         out = x + a
 
-        x = self.ln2(out)
-        x = self.fc1(x)
+        x = jax.vmap(self.ln2)(out)
+        x = jax.vmap(self.fc1)(x)
         x = jax.nn.gelu(x)
-        x = self.fc2(x)
+        x = jax.vmap(self.fc2)(x)
         x = self.drop(x, key=k2)
 
         return x + out, att
@@ -357,7 +368,7 @@ class EncoderBlock(eqx.Module):
 
 class Encoder(eqx.Module):
     blocks: PyTree[EncoderBlock]
-    inference: bool = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -415,7 +426,7 @@ class DecoderBlock(eqx.Module):
     proj: nn.Conv1d
     linear: nn.Linear
 
-    inference: bool = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -430,10 +441,10 @@ class DecoderBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
-        keys = jax.random.split(key, 8)
+        keys = jax.random.split(key, 9)
         self.inference = False
         self.ln1 = AdaLayerNorm(n_embd, key=keys[0])
-        self.ln2 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd, use_weight=True, use_bias=True)
         self.attn1 = FullAttention(n_embd, n_head, attn_p, resid_p, key=keys[1])
 
         self.attn2 = CrossAttention(
@@ -452,8 +463,8 @@ class DecoderBlock(eqx.Module):
         self.fc2 = nn.Linear(mlp_hidden_times * n_embd, n_embd, key=keys[6])
         self.drop = nn.Dropout(resid_p)
 
-        self.proj = nn.Conv1d(n_channel, n_channel * 2, 1, key=keys[6])
-        self.linear = nn.Linear(n_embd, n_feat, key=keys[7])
+        self.proj = nn.Conv1d(n_channel, n_channel * 2, 1, key=keys[7])
+        self.linear = nn.Linear(n_embd, n_feat, key=keys[8])
 
     def __call__(
         self,
@@ -469,7 +480,7 @@ class DecoderBlock(eqx.Module):
 
         a = self.ln1(x, timestep, label_emb)
 
-        a, att = self.attn1(a, key=k1)
+        a, _ = self.attn1(a, key=k1)
 
         x = x + a
 
@@ -484,25 +495,26 @@ class DecoderBlock(eqx.Module):
         trend = self.trend(x1)
         season = self.seasonal(x2)
 
-        out = self.ln2(x)
+        out = jax.vmap(self.ln2)(x)
 
-        out = self.fc1(out)
+        out = jax.vmap(self.fc1)(out)
         out = jax.nn.gelu(out)
-        out = self.fc2(out)
+        out = jax.vmap(self.fc2)(out)
         out = self.drop(out, key=k3)
 
         x = x + out
 
-        m = jnp.mean(x, axis=0, keepdims=True)
+        m = jnp.mean(x, axis=0, keepdims=False)
 
         return x - m, self.linear(m), trend, season
 
 
 class Decoder(eqx.Module):
     blocks: PyTree[EncoderBlock]
-    inference: bool = eqx.field(static=True)
+    inference: bool
     d_model: int = eqx.field(static=True)
     n_feat: int = eqx.field(static=True)
+    n_layer: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -513,7 +525,7 @@ class Decoder(eqx.Module):
         n_layer: int = 10,
         attn_p: float = 0.1,
         resid_p: float = 0.1,
-        mlp_hidden_times: int = 4,
+        mlp_times: int = 4,
         condition_dim: int = 512,
         *,
         key: PRNGKeyArray,
@@ -521,16 +533,17 @@ class Decoder(eqx.Module):
         self.inference = False
         self.d_model = n_embd
         self.n_feat = n_feat
+        self.n_layer = n_layer
 
         keys = jax.random.split(key, n_layer)
         make_block = lambda k: DecoderBlock(
-            n_feat,
             n_channel,
+            n_feat,
             n_embd,
             n_head,
             attn_p,
             resid_p,
-            mlp_hidden_times,
+            mlp_times,
             condition_dim,
             key=k,
         )
@@ -549,34 +562,32 @@ class Decoder(eqx.Module):
 
         c = x.shape[0]
 
-        mean = []
-
         season = jnp.zeros((c, self.d_model), dtype=jnp.float32)
         trend = jnp.zeros((c, self.n_feat), dtype=jnp.float32)
+        mean = jnp.zeros((self.n_layer, self.n_feat))
 
         params, static = eqx.partition(self.blocks, eqx.is_array)
 
         def f(carry, _params):
-            _x, _trend, _season, k, iter = carry
+            _x, _trend, _season, _mean, k, iter = carry
             block = eqx.combine(_params, static)
             _x, res_mean, res_trend, res_season = block(_x, enc, t, label_emb, key=k)
 
-            mean.append(res_mean)
+            _mean = _mean.at[iter].set(res_mean)
 
             return (
                 _x,
                 _trend + res_trend,
                 _season + res_season,
+                mean,
                 jax.random.fold_in(key, iter),
                 iter + 1,
             ), None
 
-        (x, trend, season, _, _), _ = jax.lax.scan(
-            f, (x, trend, season, key, 0), params
+        (x, trend, season, mean, _, _), _ = jax.lax.scan(
+            f, (x, trend, season, mean, key, 0), params
         )
-
-        res_mean = jnp.concat(mean, axis=0)
-        return x, res_mean, trend, season
+        return x, mean, trend, season
 
 
 class Transformer(eqx.Module):
@@ -589,7 +600,7 @@ class Transformer(eqx.Module):
     decoder: Decoder
     pos_dec: LearnablePosEncoding
 
-    inference: bool = eqx.field(static=True)
+    inference: bool
 
     def __init__(
         self,
@@ -611,13 +622,15 @@ class Transformer(eqx.Module):
         keys = jax.random.split(key, 8)
 
         self.emb = Conv_MLP(n_feat, n_embd, resid_p=resid_p, key=keys[0])
-        self.inverse = Conv_MLP(n_feat, n_embd, resid_p=resid_p, key=keys[1])
+        self.inverse = Conv_MLP(n_embd, n_feat, resid_p=resid_p, key=keys[1])
 
         if conv_params is None or conv_params[0] is None:
             if n_feat < 32 and n_channel < 64:
                 kernel_size, padding = 1, 0
             else:
                 kernel_size, padding = 5, 2
+        else:
+            kernel_size, padding = conv_params[0], conv_params[1]
 
         self.combine_s = nn.Conv1d(
             n_embd,
@@ -648,20 +661,21 @@ class Transformer(eqx.Module):
         )
 
         self.decoder = Decoder(
-            n_channel,
-            n_feat,
-            n_embd,
-            n_heads,
-            n_layer_dec,
-            attn_p,
-            resid_p,
-            mlp_times,
+            n_channel=n_channel,
+            n_feat=n_feat,
+            n_embd=n_embd,
+            n_head=n_heads,
+            n_layer=n_layer_dec,
+            attn_p=attn_p,
+            resid_p=resid_p,
+            mlp_times=mlp_times,
             condition_dim=n_embd,
             key=keys[6],
         )
         self.pos_dec = LearnablePosEncoding(
             n_embd, dropout=resid_p, max_len=max_len, key=keys[7]
         )
+        self.inference = False
 
     def __call__(
         self,
@@ -686,9 +700,7 @@ class Transformer(eqx.Module):
 
         res_m = jnp.mean(res, axis=0, keepdims=True)
 
-        season_error = jnp.transpose(
-            self.combine_s(jnp.transpose(season, (0, 1))), (0, 1)
-        )
+        season_error = self.combine_s(season.T).T
 
         trend = self.combine_m(mean) + res_m + trend
 
@@ -705,10 +717,13 @@ class DiffusionTS(eqx.Module):
     alphas_cumprod: Array = eqx.field(static=True)
     alphas_cumprod_minus_1_sqrt: Array = eqx.field(static=True)
     timesteps: int = eqx.field(static=True)
+    posterior_var: Array = eqx.field(static=True)
     loss_weight: Array = eqx.field(static=True)
-    inference: bool = eqx.field(static=True)
-    sqrt_r_alphas_cumprod: Array = eqx.field(static=True)
-    sqrt_r1_alphas_cumprod: Array = eqx.field(static=True)
+    posterior_mean_coef1: Array = eqx.field(static=True)
+    inference: bool
+    # sqrt_r_alphas_cumprod: Array = eqx.field(static=True)
+    # sqrt_r1_alphas_cumprod: Array = eqx.field(static=True)
+    posterior_mean_coef2: Array = eqx.field(static=True)
 
     def __init__(
         self,
@@ -775,44 +790,51 @@ class DiffusionTS(eqx.Module):
     def q_sample(self, key: PRNGKeyArray, x: Array) -> tuple[Array, Array]:
         n = x.shape[0]
         k1, k2 = jax.random.split(key)
-        t = jax.random.randint(k1, (n,), 0, self.timesteps, dtype=jnp.float32)
+        t = jax.random.randint(k1, (n,), 0, self.timesteps)
         noise = jax.random.normal(k2, x.shape)
         return (
             self.extract(self.alphas_cumprod, t, x.shape) * x
             + self.extract(self.alphas_cumprod_minus_1_sqrt, t, x.shape) * noise
-        ), t
+        ), t  # .astype(jnp.float32)
 
     def noise(self, key: PRNGKeyArray, n: int):
-        return jax.random.normal(key, (n, self.seq_len, self.in_channels))
+        return jax.random.normal(key, (n, self.in_channels, self.seq_len))
 
-    def generate(self, carry: tuple[Array, PRNGKeyArray, int], t: Array):
-        (x, key, iter) = carry
-        key = jax.random.fold_in(key, iter)
+    @eqx.filter_jit
+    def generate(self, x: Array, key: PRNGKeyArray, t: Array):
 
-        trend, season = self.model(x, t, key=key)
+        def f(carry, t):
+            x, key, iter = carry
+            key = jax.random.fold_in(key, iter)
 
-        # pred_noise = (self.extract(self.sqrt_r_alphas_cumprod, t, x.shape) * x - x_start) / self.extract(self.sqrt_r1_alphas_cumprod, t, x.shape)
-        x_start = jnp.clip(trend + season, -1.0, 1.0)
+            trend, season = self.model(x, t, key=key)
 
-        posterior_mean = (
-            self.extract(self.posterior_mean_coef1, t, x.shape) * x_start
-            + self.extract(self.posterior_mean_coef2, t, x.shape) * x
-        )
-        # posterior_var = self.extract(self.posterior_var, t, x.shape)
-        clip_var = self.extract(
-            jnp.log(jnp.clip(self.posterior_var, min=1e-20)), t, x.shape
-        )
+            # pred_noise = (self.extract(self.sqrt_r_alphas_cumprod, t, x.shape) * x - x_start) / self.extract(self.sqrt_r1_alphas_cumprod, t, x.shape)
+            x_start = jnp.clip(trend + season, -1.0, 1.0)
 
-        noise = jax.lax.cond(
-            t == 0,
-            lambda k: jnp.zeros_like(x),
-            lambda k: jax.random.normal(k, x.shape, dtype=jnp.float32),
-            key,
-        )
+            posterior_mean = (
+                self.extract(self.posterior_mean_coef1, t, x.shape) * x_start
+                + self.extract(self.posterior_mean_coef2, t, x.shape) * x
+            )
+            # posterior_var = self.model.extract(self.model.posterior_var, t, x.shape)
+            clip_var = self.extract(
+                jnp.log(jnp.clip(self.posterior_var, min=1e-20)), t, x.shape
+            )
 
-        pred = posterior_mean + jnp.exp(0.5 + clip_var) * noise
+            noise = jax.lax.cond(
+                jnp.all(t == 0),
+                lambda k: jnp.zeros_like(x),
+                lambda k: jax.random.normal(k, x.shape, dtype=jnp.float32),
+                key,
+            )
 
-        return (pred, key, iter + 1), None
+            pred = posterior_mean + jnp.exp(0.5 * clip_var) * noise
+
+            return (pred, key, iter + 1), None
+
+        (pred, _, _), _ = jax.lax.scan(f, (x, key, 0), t)
+
+        return pred
 
     def __call__(
         self,
@@ -825,8 +847,8 @@ class DiffusionTS(eqx.Module):
         if not self.inference and t is not None:
             return self.model(x, t, return_res, key=key)
         else:
-            t = jnp.arange(self.timesteps, 0)
-            (x, _, _), _ = jax.lax.scan(self.generate, (x, key, 0), t)
+            ts = jnp.expand_dims(jnp.arange(self.timesteps - 1, -1, step=-1), 1)
+            x = self.generate(x, key, ts)
             return x
 
 

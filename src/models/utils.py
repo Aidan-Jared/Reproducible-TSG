@@ -32,7 +32,7 @@ def save(
         args=ocp.args.Composite(
             state=ocp.args.StandardSave(
                 eqx.filter(
-                    kwargs.update(dict(models=models, opt=opt, key=key)), eqx.is_array
+                    dict(models=models, opt=opt, key=key), eqx.is_array
                 )
             ),
             meta=ocp.args.JsonSave(dict(done=done, **kwargs)),

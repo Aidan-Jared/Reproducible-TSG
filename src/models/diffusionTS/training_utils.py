@@ -20,7 +20,7 @@ from src.utils import Dataset, Sharding, dataloader
 from .diffusion import DiffusionTS
 
 
-@jax.tree_util.Partial(jax.vmap, in_axes=())
+@jax.tree_util.Partial(jax.vmap, in_axes=(None, 0, 0, 0))
 def model_forward(model: DiffusionTS, x: Array, t: Array, key: PRNGKeyArray) -> Array:
     trend, season = model(x, t, key=key)
     return trend + season
@@ -31,12 +31,8 @@ def l1(logits: Array, target: Array) -> Array:
 
 
 def fft_loss(logits: Array, target: Array) -> Array:
-    fft1 = jnp.transpose(
-        jnp.fft.fft(jnp.transpose(logits, (0, 1)), norm="forward"), (0, 1)
-    )
-    fft2 = jnp.transpose(
-        jnp.fft.fft(jnp.transpose(target, (0, 1)), norm="forward"), (0, 1)
-    )
+    fft1 = jnp.fft.fft(logits.T, norm="forward").T
+    fft2 = jnp.fft.fft(target.T, norm="forward").T
 
     weight = logits.shape[0] / 5
 
@@ -63,11 +59,12 @@ def step(
         key, k1, k2 = jax.random.split(key, 3)
         noise, t = model.q_sample(k1, x)
 
-        logits = model_forward(model, noise, t, k2)
+        keys = jax.random.split(k2, x.shape[0])
+        logits = model_forward(model, noise, t, keys)
 
         loss += diffusion_loss(logits, x, t, model.loss_weight) / grad_acumulate
 
-    return loss
+    return loss.sum()
 
 
 @eqx.filter_jit
@@ -83,7 +80,9 @@ def train_step(
 
     loss, grads = eqx.filter_value_and_grad(step)(model, x, grad_acumulate, key=key)
 
-    updates = optim.update(grads, opt_state, eqx.filter(model, eqx.is_inexact_array))
+    updates, opt_state = optim.update(
+        grads, opt_state, eqx.filter(model, eqx.is_inexact_array), value=loss
+    )
 
     model = eqx.apply_updates(model, updates)
 
@@ -129,13 +128,11 @@ def train_diffusionTS(
         ),
     )
 
-    ema = EMA(decay=kwargs["ema_deay"])
+    ema = EMA(decay=kwargs["ema_decay"])
 
     params = eqx.filter(model, eqx.is_inexact_array)
     opt_state = optim.init(params)
     ema_state = ema.init(params)
-
-    del params
 
     mgr = make_manager(
         kwargs["dir"],
@@ -143,20 +140,16 @@ def train_diffusionTS(
         keep=kwargs["keep"],
     )
 
-    state = (
-        {
-            "models": model,
-            "opt": opt_state,
-            "ema": ema_state,
-            "ema_params": model,
-            "key": key,
-        },
-    )
+    state = {
+        "models": (model, params),
+        "opt": (opt_state, ema_state),
+        "key": key,
+    }
     (state, start, train_it, meta) = restore(mgr, state, train_it)
+    del params
 
-    model = shard.replicate(state["models"])
-    opt_state = shard.replicate(state["opt"])
-    ema_state = shard.replicate(state["ema"])
+    (model, ema_params) = shard.replicate(state["models"])
+    (opt_state, ema_state) = shard.replicate(state["opt"])
     key = shard.replicate(state["key"])
 
     if start < total_iterations:
@@ -166,15 +159,15 @@ def train_diffusionTS(
             desc="training",
         )
 
+        train_loss = []
         for step in pbar:
-            train_loss = []
             train_it = iter(train)
 
             x = next(train_it)
             key, subkey = jax.random.split(key)
 
             model, loss, opt_state = train_step(
-                model, x, optim, opt_state, kwargs["grad_acumulate"], key=key
+                model, x, optim, opt_state, kwargs["grad_acumulate"], key=subkey
             )
 
             train_loss.append(loss.item())
@@ -186,12 +179,10 @@ def train_diffusionTS(
                 save(
                     mgr,
                     step + 1,
-                    model,
-                    opt_state,
+                    (model, ema_params),
+                    (opt_state, ema_state),
                     key,
                     train_it,
-                    ema=ema_state,
-                    ema_params=ema_params,
                     **meta,
                 )
 
@@ -204,12 +195,10 @@ def train_diffusionTS(
         save(
             mgr,
             total_iterations + 1,
-            model,
-            opt_state,
+            (model, ema_params),
+            (opt_state,ema_state),
             key,
             train_it,
-            ema=ema_state,
-            ema_params=ema_params,
             **meta,
         )
     mgr.wait_until_finished()

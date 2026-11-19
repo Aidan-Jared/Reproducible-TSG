@@ -50,7 +50,7 @@ class SinusodialPosEmb(eqx.Module):
 
         emb = jnp.exp(jnp.arange(0, half_dim, dtype=jnp.float32) * -emb)
 
-        emb = x[:, None] * emb[None, :]
+        emb = x * emb #x[:, None] * emb[None, :]
         emb = jnp.concat((jnp.sin(emb), jnp.cos(emb)), axis=-1)
         return emb
 
@@ -67,8 +67,8 @@ class AdaLayerNorm(eqx.Module):
         key: PRNGKeyArray,
     ):
         self.emb = SinusodialPosEmb(n_emb)
-        self.fc = nn.Linear(n_emb, n_emb**2, key=key)
-        self.ln = nn.LayerNorm(n_emb, elementwise_affine=False)
+        self.fc = nn.Linear(n_emb, n_emb*2, key=key)
+        self.ln = nn.LayerNorm(n_emb, use_weight=False, use_bias=False)
 
     def __call__(
         self, x: Array, timestep: Array, label_emb: Array | None = None
@@ -80,11 +80,11 @@ class AdaLayerNorm(eqx.Module):
 
         emb = jax.nn.silu(emb)
 
-        emb = jnp.expand_dims(self.fc(emb), 0)
+        emb = self.fc(emb)
 
-        scale, shift = jnp.array_split(emb, 2, axis=1)
+        scale, shift = jnp.array_split(emb, 2, axis=0)
 
-        x = self.ln(x) * (1 + scale) + shift
+        x = jax.vmap(self.ln)(x) * (1 + scale) + shift
 
         return x
 
@@ -124,10 +124,10 @@ class Conv_MLP(eqx.Module):
         self.drop = nn.Dropout(resid_p)
 
     def __call__(self, x: Array, *, key: PRNGKeyArray):
-        x = jnp.transpose(x, (0, 1))
+        # x = jnp.transpose(x, (0, 1))
 
-        x = self.conv(x)
+        x = self.conv(x.T)
 
         x = self.drop(x, key=key)
 
-        return jnp.transpose(x, (0, 1))
+        return x.T #jnp.transpose(x, (0, 1))

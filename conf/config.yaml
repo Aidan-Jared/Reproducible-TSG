@@ -1,7 +1,7 @@
 defaults:
   - dataset: stock_short
-  - model: timegan
-  - mode:  pseudo #evaluate #train,
+  - model: diffusionts
+  - mode: train  #evaluate #,pseudo
   - _self_
 
 split:
