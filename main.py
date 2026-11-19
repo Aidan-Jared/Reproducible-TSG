@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from time import time
+import glob
 
 import jax
 import jax.numpy as jnp
@@ -146,13 +147,13 @@ def main(cfg: DictConfig):
             )
         X_syn = load_npy_glob(syn_dir)
         results = evaluate(X, X_syn, seed=cfg.seed, **cfg.mode)
+        results["synthetic_files"] = [os.path.basename(path) for path in sorted(glob.glob(syn_dir))]
 
-        with open(cfg.save + "_metrics.json", "r") as f:
-            times = json.load(f)
-        results.update(times)
+        evaluation_path = cfg.save + "_evaluation.json"
+        os.makedirs(os.path.dirname(evaluation_path) or ".", exist_ok=True)
 
-        with open(cfg.save + "_metrics.json", "w") as f:
-            json.dump(results, f)
+        with open(evaluation_path, "w") as f:
+            json.dump(results, f, indent=2)
 
 
 if __name__ == "__main__":

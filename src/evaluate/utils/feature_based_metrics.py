@@ -64,43 +64,40 @@ def _histoLoss(
     Returns: 
         Mean absolute difference between the histogram densities.
     """
-    def _hist(x, n_bins):
-        a = x.min()
-        b = x.max()
-        b = jax.lax.cond(a == b, lambda b: b + 1e-5, lambda b: b, x.max())
-
-        count, bins = jnp.histogram(x, bins=n_bins, range=(a, b))
+    def _hist(x, n_bins, bins=None):
+        if bins is None:
+            a = x.min()
+            b = x.max()
+            b = jax.lax.cond(a == b, lambda b: b + 1e-5, lambda b: b, x.max())
+            count, bins = jnp.histogram(x, bins=n_bins, range=(a, b))
+        else:
+            count, _ = jnp.histogram(x, bins=bins)
 
         delta = bins[1] - bins[0]
-
         count = count / delta / (x.shape[0] * x.shape[1])
         return count, bins
 
     _hist_jit = jax.jit(_hist, static_argnames="n_bins")
     densities = []
-    locs = []
-    deltas = []
+    edges = []
 
     for i in range(X.shape[2]):
         temp_den = []
-        temp_deltas = []
-        temp_locs = []
+        temp_edges = []
         for j in range(X.shape[1]):
             x_ji = X[:, j, i].reshape(-1, 1)
             d, b = _hist_jit(x_ji, n_bins)
             temp_den.append(d)
-            temp_deltas.append(b[1:2] - b[:1])
-            temp_locs.append(0.5 * (b[1:] + b[:-1]))
+            temp_edges.append(b)
         densities.append(temp_den)
-        deltas.append(temp_deltas)
-        locs.append(temp_locs)
+        edges.append(temp_edges)
 
     loss = []
 
     for i in range(X_syn.shape[2]):
         for j in range(X_syn.shape[1]):
             x_ji = X_syn[:, j, i].reshape(-1, 1) # edited from 'X' to 'X_syn' here
-            den, _ = _hist_jit(x_ji, n_bins=len(densities[i][j]))
+            den, _ = _hist_jit(x_ji, n_bins, bins=edges[i][j])
             loss.append(jnp.abs(den - densities[i][j]).mean(0))
     return jnp.stack(loss).mean()
 
@@ -111,7 +108,7 @@ def mdd(X: Array, X_syn: Array, n_bins: int = 50) -> Array:
     Returns:
         Mean absolute difference between the real and synthetic marginal histogram densities.
     """
-    return _histoLoss(X[:, 1:, :], X_syn[:, 1:, :], n_bins=n_bins)
+    return _histoLoss(X, X_syn, n_bins=n_bins)
 
 
 def acd(X: Array, X_syn: Array, max_lag: int = 64) -> Array:
@@ -151,11 +148,11 @@ def sd(X, X_syn) -> Array:
     """Skewness difference between real and synthetic data."""
     skew_real = _skew(X)
     skew_syn = _skew(X_syn)
-    return jnp.mean(skew_syn - skew_real)
+    return jnp.mean(jnp.abs(skew_syn - skew_real))
 
 
 def kd(X: Array, X_syn: Array) -> Array:
     """Kurtosis difference between real and synthetic data."""
     kur_real = _kur(X)
     kur_syn = _kur(X_syn)
-    return jnp.mean(kur_syn - kur_real)
+    return jnp.mean(jnp.abs(kur_syn - kur_real))

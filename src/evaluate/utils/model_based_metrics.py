@@ -73,33 +73,43 @@ def alpha_p(
 
     synth_to_center = jnp.linalg.norm(X_syn - emb_center, axis=1)
 
-    real_to_real, _ = _knn(X, X, k=2) # find nearest real neighbour and nearest synthetic neighbour for each real embedding
-    real_to_syn, real_to_syn_args = _knn(X, X_syn, k=1)
+    real_to_real, _ = _knn(X, X, k=2)
+    syn_to_real, syn_to_real_args = _knn(X_syn, X, k=1)
+    real_to_real = real_to_real[:, 1]
 
-    real_to_real = real_to_real[:, 1]  # .squeeze()
-    real_to_syn = real_to_syn.squeeze()
-    real_to_syn_args = real_to_syn_args.squeeze()
+    synth_to_synth_center = jnp.linalg.norm(X_syn - synth_center, axis=1)
+    synth_radii = jnp.quantile(synth_to_synth_center, alphas)
 
-    real_synth_closets = X_syn[real_to_syn_args] # distances of nearest synthetic neighbours from the synthetic centre
-    real_synth_closets_d = jnp.linalg.norm(real_synth_closets - synth_center, axis=1)
+    synth_sq = jnp.sum(X_syn ** 2, axis=1)[None, :]
+    min_radius = []
+    for start in range(0, X.shape[0], 128):
+        real_batch = X[start: start + 128]
+        distance_sq = jnp.maximum(
+            jnp.sum(real_batch ** 2, axis=1, keepdims=True)
+            + synth_sq
+            - 2.0 * (real_batch @ X_syn.T),
+            0.0,
+        )
+        nearby = distance_sq <= real_to_real[start: start + 128, None] ** 2
+        min_radius.append(
+            jnp.where(
+                nearby, synth_to_synth_center[None, :], jnp.inf
+            ).min(axis=1)
+        )
+    min_radius = jnp.concatenate(min_radius)
 
-    closets_synth_radii = jnp.quantile(real_synth_closets_d, alphas)
-
-    def _radii(Radii: Array, closets_synth_radii: Array):
+    def _radii(Radii: Array, synth_radius: Array):
         # Alpha-precision: proportion of synthetic embeddings within the real-data radius
         precision_audit_mask = synth_to_center <= Radii
         alpha_precision = jnp.mean(precision_audit_mask)
 
-        # Beta-coverage: proportion of real embeddings adequately represented by nearby synthetic embeddings
-        beta_coverage = jnp.mean(
-            (real_to_syn <= real_to_real)
-            * (real_synth_closets_d <= closets_synth_radii)
-        )
+        # Beta-coverage: real embeddings covered by the selected synthetic support
+        beta_coverage = jnp.mean(min_radius <= synth_radius)
         return alpha_precision, beta_coverage
 
-    alpha_p_c, beta_c_c = jax.vmap(_radii, in_axes=(0, 0))(Radii, closets_synth_radii)
+    alpha_p_c, beta_c_c = jax.vmap(_radii, in_axes=(0, 0))(Radii, synth_radii)
 
-    authen = real_to_real[real_to_syn_args] < real_to_syn
+    authen = real_to_real[syn_to_real_args.squeeze()] < syn_to_real.squeeze()
     authenticity = jnp.mean(authen)
 
     Delta_precision_alpha = 1 - jnp.sum(jnp.abs(alphas - alpha_p_c) / jnp.sum(alphas))
@@ -211,8 +221,8 @@ def _rnn_eval(
                     key=subkey2,
                 )
             )
-    scores = jnp.array(scores)
-    return scores.mean(), scores.std()
+    scores = jnp.array(scores).reshape(runs, X_syn.shape[0])
+    return scores.mean(), scores.std(), scores
 
 
 def rnn_models(
@@ -240,7 +250,7 @@ def rnn_models(
         metrics = ["discriminative_score", "predictive_score"]
     if "discriminative_score" in metrics:
         print("training discriminative model")
-        dis, dis_std = _rnn_eval(
+        dis, dis_std, dis_runs = _rnn_eval(
             X,
             X_syn,
             train_discriminator,
@@ -252,13 +262,15 @@ def rnn_models(
         )
         res["discriminative_score"] = dis.item()
         res["discriminative_score_std"] = dis_std.item()
+        res["discriminative_score_per_evaluator_and_generated_run"] = dis_runs.tolist()
     if "predictive_score" in metrics:
         print("training predictive model")
-        pred, pred_std = _rnn_eval(
+        pred, pred_std, pred_runs = _rnn_eval(
             X, X_syn, train_predictor, cell_type, runs, iterations, batch_size, key=key
         )
         res["predictive_score"] = pred.item()
         res["predictive_score_std"] = pred_std.item()
+        res["predictive_score_per_evaluator_and_generated_run"] = pred_runs.tolist()
     return res
 
 
@@ -368,12 +380,19 @@ def ts2vec_metrics(
         fids = jnp.array(fids)
         results["fid"] = fids.mean().item()
         results["fid_std"] = fids.std().item()
+        results["fid_per_evaluator_and_generated_run"] = fids.tolist()
     if "alpha_p" in metrics:
         alpha_p_cs = jnp.stack(alpha_p_cs, axis=0)
         beta_c_cs = jnp.stack(beta_c_cs, axis=0)
         Delta_precision_alphas = jnp.array(Delta_precision_alphas)
         Delta_precision_betas = jnp.array(Delta_precision_betas)
         authenticities = jnp.array(authenticities)
+
+        results["alpha_p_c_per_evaluator_and_generated_run"] = (alpha_p_cs.reshape(runs, X_syn.shape[0], -1).tolist())
+        results["beta_c_c_per_evaluator_and_generated_run"] = (beta_c_cs.reshape(runs, X_syn.shape[0], -1).tolist())
+        results["Delta_precision_alphas_per_evaluator_and_generated_run"] = (Delta_precision_alphas.reshape(runs, X_syn.shape[0]).tolist())
+        results["Delta_precision_betas_per_evaluator_and_generated_run"] = (Delta_precision_betas.reshape(runs, X_syn.shape[0]).tolist())
+        results["authenticities_per_evaluator_and_generated_run"] = (authenticities.reshape(runs, X_syn.shape[0]).tolist())
 
         results["alphas"] = alphas.tolist()
         results["alpha_p_c"] = alpha_p_cs.mean(0).tolist()
