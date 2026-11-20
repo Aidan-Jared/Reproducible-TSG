@@ -16,6 +16,7 @@ The currently implemented models and the original source code
 | 2022 | TTS-GAN          | GAN       | general TS                    | https://github.com/imics-lab/tts-gan                         |
 | 2021 | TimeVAE          | VAE       | general TS                    | https://github.com/abudesai/timeVAE                          |
 | 2023 | TimeVQVAE        | VAE       | general TS                    | https://github.com/ML4ITS/TimeVQVAE                          |
+| 2024 | Diffusion-TS        | Diffusion       | general TS                    | https://github.com/Y-debug-sys/Diffusion-TS/tree                          |
 <!--| 2016 | C-RNN-GAN        | GAN       | music                         | https://github.com/olofmogren/c-rnn-gan                      |
 | 2017 | RGAN             | GAN       | general (w/ medical) TS       | https://github.com/ratschlab/RGAN                            |
 | 2018 | T-CGAN           | GAN       | irregular TS                  | https://github.com/gioramponi/GAN_Time_Series                |

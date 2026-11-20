@@ -45,9 +45,10 @@ def eval(X: Array, X_syn: Array, metrics: list[str]):
     for j, (metric, fn) in enumerate(eval_metrics.items()):
         if metric not in metrics:
             continue
-        res = jax.vmap(fn, in_axes=(None, 0))(X, X_syn).tolist()
-        results[f"{metric}_mean"] = jnp.mean(jnp.array(res))
-        results[f"{metric}_std"] = jnp.std(jnp.array(res))
+        res = jax.vmap(fn, in_axes=(None, 0))(X, X_syn)
+        results[f"{metric}_per_generated_run"] = res.tolist()
+        results[f"{metric}_mean"] = jnp.mean(res).item()
+        results[f"{metric}_std"] = jnp.std(res).item()
     return results
 
 
@@ -136,7 +137,7 @@ def evaluate(
                 key=subkey2,
             )
         )
-    results = eval(X, X_syn, metrics) # compute feature- and distance-based metrics, then merge results with model-based metrics
+    results.update(eval(X, X_syn, metrics)) # compute feature- and distance-based metrics, then merge results with model-based metrics
 
     # generate plots
     if "t-SNE" in metrics: # visualise real and synth data

@@ -1,9 +1,11 @@
-import jax
 import math
-import jax.numpy as jnp
-from jaxtyping import Array, PRNGKeyArray
+
 import equinox as eqx
+import jax
+import jax.numpy as jnp
 from equinox import nn
+from jaxtyping import Array, PRNGKeyArray
+from statsmodels.sandbox.tsa.fftarma import w
 
 
 class moving_avg(eqx.Module):
@@ -50,7 +52,7 @@ class SinusodialPosEmb(eqx.Module):
 
         emb = jnp.exp(jnp.arange(0, half_dim, dtype=jnp.float32) * -emb)
 
-        emb = x * emb #x[:, None] * emb[None, :]
+        emb = x * emb  # x[:, None] * emb[None, :]
         emb = jnp.concat((jnp.sin(emb), jnp.cos(emb)), axis=-1)
         return emb
 
@@ -67,7 +69,7 @@ class AdaLayerNorm(eqx.Module):
         key: PRNGKeyArray,
     ):
         self.emb = SinusodialPosEmb(n_emb)
-        self.fc = nn.Linear(n_emb, n_emb*2, key=key)
+        self.fc = nn.Linear(n_emb, n_emb * 2, key=key)
         self.ln = nn.LayerNorm(n_emb, use_weight=False, use_bias=False)
 
     def __call__(
@@ -130,4 +132,4 @@ class Conv_MLP(eqx.Module):
 
         x = self.drop(x, key=key)
 
-        return x.T #jnp.transpose(x, (0, 1))
+        return x.T  # jnp.transpose(x, (0, 1))

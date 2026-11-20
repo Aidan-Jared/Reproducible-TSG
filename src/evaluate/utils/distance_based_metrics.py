@@ -20,23 +20,7 @@ def ed(X: Array, X_syn: Array) -> Array:
     Returns:
         Mean Euclidean distance between real and synthetic data.
     """
-    n_sample = X.shape[0]
-    n_series = X.shape[2]
-    distance_eu = []
-
-    def _distance(X, X_syn):
-        total_distance_eu = 0
-        for j in range(n_series):
-            distance = jnp.linalg.norm(X[i, :, j] - X_syn[i, :, j])
-            total_distance_eu += distance
-        return total_distance_eu / n_series
-
-    for i in range(n_sample):
-        distance_eu.append(jax.jit(_distance)(X, X_syn))
-
-    distance_eu = jnp.array(distance_eu)
-
-    return distance_eu.mean()
+    return jnp.linalg.norm(X - X_syn, axis=1).mean()
 
 
 def _ts_features(x: Array):
@@ -52,16 +36,20 @@ def _ts_features(x: Array):
             jnp.sqrt(jnp.mean(x**2, 1)),
             jnp.min(x, 1),
             jnp.max(x, 1),
-        ]
+        ],
+        axis=-1,
     )
 
 
 def acs(X: Array, X_syn: Array):
-    """Calculates average cosine similarity."""
-    F = jax.vmap(_ts_features, in_axes=(0))(jnp.stack((X, X_syn), axis=0))
-    return jnp.mean(
-        F[0] @ F[1].T / (jnp.linalg.norm(F[0]) * jnp.linalg.norm(F[1]))
-    )
+    """Calculates mean cosine similarity across all real-synthetic series pairs."""
+    real = _ts_features(X)
+    synthetic = _ts_features(X_syn)
+
+    real_unit = real / jnp.maximum(jnp.linalg.norm(real, axis=1, keepdims=True), 1e-8)
+    synthetic_unit = synthetic / jnp.maximum(jnp.linalg.norm(synthetic, axis=1, keepdims=True), 1e-8)
+
+    return jnp.dot(real_unit.mean(axis=0), synthetic_unit.mean(axis=0))
 
 
 def dtw(X, X_syn):

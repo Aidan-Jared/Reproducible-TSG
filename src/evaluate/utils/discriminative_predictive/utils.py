@@ -61,7 +61,7 @@ def discrim_loss(y: Array, y_syn: Array):
 def discrim_step(model: RNNEval, input: Array):
     # input = jnp.stack((X, X_syn), axis=0)
     output, _ = jax.vmap(jax.vmap(model, in_axes=(0)), in_axes=(0))(input)
-    return discrim_loss(output[0], output[1])
+    return discrim_loss(output[:, 0], output[:, 1])
 
 
 def pred_loss(y: Array, pred: Array):
@@ -178,6 +178,6 @@ def train_predictor(
     test_X = X[:, :-1, : dim - 1]
     test_y = X[:, 1:, dim - 1 :]
     pred = jnp.concatenate(
-        [jax.vmap(model)(test_X[i : i + 1024])[1] for i in range(0, len(test_X), 1024)]
+        [jax.vmap(model.sequence)(test_X[i: i + 1024])for i in range(0, len(test_X), 1024)]
     )
-    return jnp.mean(jax.vmap(pred_loss, in_axes=(0, 0))(test_y, pred))
+    return pred_loss(test_y, pred)
