@@ -3,7 +3,7 @@ name: DiffusionTS
 n_layer_enc: 2
 n_layer_dec: 2
 d_model: 64
-total_iterations: 5
+total_iterations: 5000
 timesteps: 500
 n_heads: 4
 mlp_times: 4
