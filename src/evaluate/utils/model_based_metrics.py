@@ -27,23 +27,25 @@ def _knn(q: Array, x: Array, k: int) -> tuple[Array, Array]:
     Returns:
         Tuple containing the nearest-neighbour distances and indices.
     """
-    q2 = jnp.sum(q**2, axis=1, keepdims=True)
     x2 = jnp.sum(x**2, axis=1)[None, :]
-    d = jnp.maximum(q2 + x2 - 2.0 * (q @ x.T), 0.0)
-    ned_d, idx = jax.lax.top_k(-d, k)
-    return jnp.sqrt(-ned_d), idx
+    distances = []
+    indices = []
+    for start in range(0, q.shape[0], 128):
+        batch = q[start: start + 128]
+        q2 = jnp.sum(batch ** 2, axis=1, keepdims=True)
+        d = jnp.maximum(q2 + x2 - 2.0 * (batch @ x.T), 0.0)
+        ned_d, idx = jax.lax.top_k(-d, k)
+        distances.append(jnp.sqrt(-ned_d))
+        indices.append(idx)
+    return jnp.concatenate(distances), jnp.concatenate(indices)
 
 
-def alpha_p(
-    X: Array, X_syn: Array
-) -> tuple[
+def alpha_p(X: Array, X_syn: Array) -> tuple[Array,
     Array,
     Array,
     Array,
     Array,
-    Array,
-    Array,
-]:
+    Array,]:
     """Calculate alpha-precision, beta-coverage, and authenticity.
 
     Evaluates the quality and coverage of synthetic embeddings relative to
