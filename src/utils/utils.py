@@ -177,19 +177,20 @@ def load_npy_glob(pattern, recursive=False):
         raise FileNotFoundError(f"No files match {pattern}")
     return jnp.asarray(jnp.stack([jnp.load(f) for f in files]))
 
-@jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, None))
+@jax.tree_util.Partial(filter_vmap, in_axes=(None, 0, 0))
 def _step(model, z: Array, key: PRNGKeyArray) -> Array:
     return model(z, key=key)
 
 
 def generate(model, data: Array, *, key: PRNGKeyArray, batch_size: int | None = None) -> Array:
     z = model.noise(key, data.shape[0])
+    sample_keys = jax.random.split(jax.random.fold_in(key, 1), data.shape[0])
     if batch_size is None:
-        syn_data = _step(model, z, key)
+        syn_data = _step(model, z, sample_keys)
     else:
         batches = []
         for i in range(0, z.shape[0], batch_size):
-            batches.append(_step(model, z[i: i + batch_size], key))
+            batches.append(_step(model, z[i: i + batch_size], sample_keys[i: i + batch_size]))
         syn_data = jnp.concatenate(batches, axis=0)
 
     return syn_data

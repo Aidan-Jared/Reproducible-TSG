@@ -14,7 +14,7 @@ from .model_utils import AdaLayerNorm, Conv_MLP, LearnablePosEncoding, series_de
 class TrendBlock(eqx.Module):
     conv1: nn.Conv1d
     conv2: nn.Conv1d
-    poly_space: Array = eqx.field(static=True)
+    poly_space: Array
     act: Callable = eqx.field(static=True)
 
     def __init__(
@@ -57,7 +57,7 @@ class TrendBlock(eqx.Module):
         x = self.conv1(x)
         x = self.act(x).T
         x = self.conv2(x)  # .T
-        trend_vals = jnp.matmul(x, self.poly_space)
+        trend_vals = jnp.matmul(x, jax.lax.stop_gradient(self.poly_space))
         return trend_vals.T
 
 
@@ -128,7 +128,7 @@ class FourierLayer(eqx.Module):
 
 class SeasonBlock(eqx.Module):
     season: nn.Conv1d
-    poly_space: Array = eqx.field(static=True)
+    poly_space: Array
 
     def __init__(
         self, in_dim: int, out_dim: int, factor: int = 1, *, key: PRNGKeyArray
@@ -162,7 +162,7 @@ class SeasonBlock(eqx.Module):
 
     def __call__(self, input: Array):
         x = self.season(input)
-        season_val = jnp.matmul(jnp.transpose(x, (0, 1)), self.poly_space)
+        season_val = jnp.matmul(jnp.transpose(x, (0, 1)), jax.lax.stop_gradient(self.poly_space))
 
         return jnp.transpose(season_val, (0, 1))
 
@@ -341,7 +341,7 @@ class EncoderBlock(eqx.Module):
         self.attn = FullAttention(n_emb, n_head, attn_p, resid_p, key=keys[1])
 
         self.fc1 = nn.Linear(n_emb, mlp_times * n_emb, key=keys[2])
-        self.fc2 = nn.Linear(mlp_times * n_emb, n_emb, key=keys[2])
+        self.fc2 = nn.Linear(mlp_times * n_emb, n_emb, key=keys[3])
         self.drop = nn.Dropout(resid_p)
 
     def __call__(
@@ -353,8 +353,7 @@ class EncoderBlock(eqx.Module):
         key: PRNGKeyArray,
     ) -> tuple[Array, Array]:
         k1, k2 = jax.random.split(key)
-        x = self.ln1(x, timestep, label_emb)
-        a, att = self.attn(x, key=k1)
+        a, att = self.attn(self.ln1(x, timestep, label_emb), key=k1)
         out = x + a
 
         x = jax.vmap(self.ln2)(out)
@@ -579,7 +578,7 @@ class Decoder(eqx.Module):
                 _x,
                 _trend + res_trend,
                 _season + res_season,
-                mean,
+                _mean,
                 jax.random.fold_in(key, iter),
                 iter + 1,
             ), None
@@ -685,7 +684,7 @@ class Transformer(eqx.Module):
         *,
         key: PRNGKeyArray,
     ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
-        keys = jax.random.split(key)
+        keys = jax.random.split(key, 6)
         emb = self.emb(x, key=keys[0])
 
         inp_enc = self.pos_enc(emb, key=keys[1])
@@ -714,16 +713,16 @@ class DiffusionTS(eqx.Module):
     model: Transformer
     seq_len: int = eqx.field(static=True)
     in_channels: int = eqx.field(static=True)
-    alphas_cumprod: Array = eqx.field(static=True)
-    alphas_cumprod_minus_1_sqrt: Array = eqx.field(static=True)
+    alphas_cumprod: Array
+    alphas_cumprod_minus_1_sqrt: Array
     timesteps: int = eqx.field(static=True)
-    posterior_var: Array = eqx.field(static=True)
-    loss_weight: Array = eqx.field(static=True)
-    posterior_mean_coef1: Array = eqx.field(static=True)
+    posterior_var: Array
+    loss_weight: Array
+    posterior_mean_coef1: Array
     inference: bool
     # sqrt_r_alphas_cumprod: Array = eqx.field(static=True)
     # sqrt_r1_alphas_cumprod: Array = eqx.field(static=True)
-    posterior_mean_coef2: Array = eqx.field(static=True)
+    posterior_mean_coef2: Array
 
     def __init__(
         self,
@@ -784,7 +783,7 @@ class DiffusionTS(eqx.Module):
 
     def extract(self, a: Array, t: Array, shape):
         n = t.shape[0]
-        out = jnp.take_along_axis(a, t, axis=-1)
+        out = jnp.take_along_axis(jax.lax.stop_gradient(a), t, axis=-1)
         return jnp.reshape(out, (n, *((1,) * (len(shape) - 1))))
 
     def q_sample(self, key: PRNGKeyArray, x: Array) -> tuple[Array, Array]:
@@ -793,7 +792,7 @@ class DiffusionTS(eqx.Module):
         t = jax.random.randint(k1, (n,), 0, self.timesteps)
         noise = jax.random.normal(k2, x.shape)
         return (
-            self.extract(self.alphas_cumprod, t, x.shape) * x
+            self.extract(jnp.sqrt(self.alphas_cumprod), t, x.shape) * x
             + self.extract(self.alphas_cumprod_minus_1_sqrt, t, x.shape) * noise
         ), t  # .astype(jnp.float32)
 

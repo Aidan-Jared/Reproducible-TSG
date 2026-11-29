@@ -7,10 +7,11 @@ total_iterations: 5000
 timesteps: 500
 n_heads: 4
 mlp_times: 4
-attn_pd: 0.0
-resid_pd: 0.0
+attn_p: 0.0
+resid_p: 0.0
 conv_params: [1, 0]
 lr: 0.00001
+warmup_lr: 0.0008
 min_lr: 0.00001
 grad_acumulate: 2
 ema_decay: 0.995
@@ -20,6 +21,4 @@ patience: 2000
 threshold: 0.1
 warmup: 500
 batch_size: 64
-
-checkpoint:
-  every: 1
+gen_batch_size: 8

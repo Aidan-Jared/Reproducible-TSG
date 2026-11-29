@@ -5,7 +5,6 @@ import jax
 import jax.numpy as jnp
 from equinox import nn
 from jaxtyping import Array, PRNGKeyArray
-from statsmodels.sandbox.tsa.fftarma import w
 
 
 class moving_avg(eqx.Module):

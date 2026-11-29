@@ -6,6 +6,7 @@ from optax import (
     GradientTransformationExtraArgs,
     adam,
     chain,
+    clip_by_global_norm,
     warmup_constant_schedule,
 )
 from optax import (
@@ -34,7 +35,7 @@ def fft_loss(logits: Array, target: Array) -> Array:
     fft1 = jnp.fft.fft(logits.T, norm="forward").T
     fft2 = jnp.fft.fft(target.T, norm="forward").T
 
-    weight = logits.shape[0] / 5
+    weight = logits.shape[0] ** 0.5 / 5
 
     return weight * (
         l1(jnp.real(fft1), jnp.real(fft2)) + l1(jnp.imag(fft1), jnp.imag(fft2))
@@ -43,28 +44,31 @@ def fft_loss(logits: Array, target: Array) -> Array:
 
 def diffusion_loss(logits: Array, target: Array, t: Array, weight: Array):
     loss = jax.vmap(l1)(logits, target) + jax.vmap(fft_loss)(logits, target)
-    loss = jnp.mean(loss)
-
-    n = t.shape[0]
-    out = jnp.take_along_axis(weight, t, axis=-1)
-    out = jnp.reshape(out, (n, *((1,) * (len(loss.shape) - 1))))
-    return jnp.mean(loss * out)
+    per_sample = jnp.mean(loss, axis=(1, 2))
+    sample_weights = jax.lax.stop_gradient(jnp.take(weight, t))
+    return jnp.mean(per_sample * sample_weights)
 
 
 def step(
     model: DiffusionTS, x: Array, grad_acumulate: int, *, key: PRNGKeyArray
 ) -> Array:
-    loss = jnp.array([0.0])
-    for _ in range(grad_acumulate):
-        key, k1, k2 = jax.random.split(key, 3)
-        noise, t = model.q_sample(k1, x)
+    if x.ndim == 3 and grad_acumulate == 1:
+        x = x[None, ...]
+    if x.ndim != 4 or x.shape[0] != grad_acumulate:
+        raise ValueError("Expected one batch per accumulation step")
 
-        keys = jax.random.split(k2, x.shape[0])
+    loss = jnp.array(0.0)
+    for i in range(grad_acumulate):
+        batch = x[i]
+        key, k1, k2 = jax.random.split(key, 3)
+        noise, t = model.q_sample(k1, batch)
+
+        keys = jax.random.split(k2, batch.shape[0])
         logits = model_forward(model, noise, t, keys)
 
-        loss += diffusion_loss(logits, x, t, model.loss_weight) / grad_acumulate
+        loss += diffusion_loss(logits, batch, t, model.loss_weight) / grad_acumulate
 
-    return loss.sum()
+    return loss
 
 
 @eqx.filter_jit
@@ -113,12 +117,13 @@ def train_diffusionTS(
     train_it = iter(train)
 
     schedule = warmup_constant_schedule(
-        init_value=0.0, peak_value=lr, warmup_steps=kwargs["warmup"]
+        init_value=lr, peak_value=kwargs["warmup_lr"], warmup_steps=kwargs["warmup"]
     )
 
-    min_scale = kwargs["min_lr"] / lr
+    min_scale = kwargs["min_lr"] / kwargs["warmup_lr"]
 
     optim = chain(
+        clip_by_global_norm(1.0),
         adam(schedule, b1=0.9, b2=0.96),
         reduce_on_plateau(
             factor=kwargs["factor"],
@@ -161,9 +166,7 @@ def train_diffusionTS(
 
         train_loss = []
         for step in pbar:
-            train_it = iter(train)
-
-            x = next(train_it)
+            x = jnp.stack([next(train_it) for _ in range(kwargs["grad_acumulate"])])
             key, subkey = jax.random.split(key)
 
             model, loss, opt_state = train_step(
@@ -172,7 +175,10 @@ def train_diffusionTS(
 
             train_loss.append(loss.item())
 
-            if step % kwargs["update_interval"]:
+            if (
+                (step + 1) % kwargs["update_interval"] == 0
+                or step + 1 == total_iterations
+            ):
                 ema_params, ema_state = ema.update(
                     eqx.filter(model, eqx.is_inexact_array), ema_state
                 )
@@ -199,6 +205,7 @@ def train_diffusionTS(
             (opt_state,ema_state),
             key,
             train_it,
+            force=True,
             **meta,
         )
     mgr.wait_until_finished()
