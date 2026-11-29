@@ -43,7 +43,10 @@ def autocorrelation(X: Array, X_syn: Array, max_lag: int = 4) -> Array:
         n_fft = 1 << _bit_length(2 * x.shape[1] - 1)
         F = jnp.fft.rfft(x, n=n_fft, axis=1)
         acov = jnp.fft.irfft(F * jnp.conj(F), n=n_fft, axis=1)[:, : max_lag + 1, :]
-        return (acov / acov[:, :1, :] + 1e-9).mean(0)
+        lag_zero = acov[:, :1, :]
+        valid = lag_zero > 0
+        normalized = acov / jnp.where(valid, lag_zero, 1.0)
+        return jnp.where(valid, normalized, 0.0).mean(0)
 
     real_ac = _auto(X)
     syn_ac = _auto(X_syn)
