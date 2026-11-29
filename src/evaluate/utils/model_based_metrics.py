@@ -291,6 +291,7 @@ def ts2vec_metrics(
     max_train_length: int = 3000,
     *,
     key: PRNGKeyArray,
+    run_seeds: Array | None = None,
 ):
     """Evaluate synthetic data using TS2Vec representations.
 
@@ -316,7 +317,8 @@ def ts2vec_metrics(
     results = {}
     if metrics is None:
         metrics = ["alpha_p", "FID"]
-    seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
+    if run_seeds is None:
+        run_seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
     if "FID" in metrics:
         fids = []
     if "alpha_p" in metrics:
@@ -327,7 +329,7 @@ def ts2vec_metrics(
         authenticities = []
 
     print("training ts2vec")
-    for seed in seeds:
+    for seed in run_seeds:
         seed = seed.item()
         subkey1, subkey2, key = jax.random.split(key, 3)
         model, optim, opt_state = build_TS2Vec(
