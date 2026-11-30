@@ -183,6 +183,8 @@ READERS = {
     "energy_short": _read_energy,
     "energy_long": _read_energy,
     "eeg": _read_eeg,
+    "eeg_short": _read_eeg,
+    "eeg_long": _read_eeg,
     "hapt": _read_hapt,
     "air": _read_air,
     "boiler": _read_boiler,
