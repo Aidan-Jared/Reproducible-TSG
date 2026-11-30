@@ -70,8 +70,8 @@ def segment_copy(X: Array, X_syn: Array, k: float, *, key: PRNGKeyArray):
 
     n, length, C = X.shape
 
-    budget = int(X.shape[0] * k)
-    block = int(X.shape[0] * k / 2)
+    budget = max(1, int(round(length * k)))
+    block = max(1, int(round(length * k / 2)))
 
     starts = jnp.arange(0, length, block)
     n_blocks = starts.shape[0]
@@ -155,7 +155,7 @@ def time_shuffle(X: Array, k: float, block_size: int = 1, *, key: PRNGKeyArray):
 
 
 def gaussian_noise(X: Array, k: float, *, key: PRNGKeyArray):
-    noise = (k / 2) * jr.normal(key, shape=X.shape, dtype=jnp.float32)
+    noise = jnp.sqrt(k / 2) * jr.normal(key, shape=X.shape, dtype=X.dtype)
     return X + noise
 
 
@@ -163,7 +163,7 @@ def misalignment(X: Array, k: float, *, key: PRNGKeyArray):
     assert X.ndim > 1
 
     batch, length, channels = X.shape
-    max_shift = jnp.round(k * (length - 1)).astype(jnp.int32)
+    max_shift = int(k * (length - 1))
     if max_shift < 1:
         return X
 
@@ -171,7 +171,7 @@ def misalignment(X: Array, k: float, *, key: PRNGKeyArray):
 
     mask = jr.bernoulli(subkey1, p=k, shape=(batch, channels))
 
-    p_val = jr.randint(subkey2, shape=(batch, channels), minval=1, maxval=max_shift)
+    p_val = jr.randint(subkey2, shape=(batch, channels), minval=1, maxval=max_shift + 1)
 
     direction = jr.choice(subkey3, jnp.array([-1, 1]), shape=(batch, channels))
 
@@ -187,14 +187,25 @@ def misalignment(X: Array, k: float, *, key: PRNGKeyArray):
         out_axes=0,
     )(x_t, indicies)
 
+    join = shifts % length
+    before = (join - 1) % length
+    rows = jnp.arange(batch)[:, None]
+    cols = jnp.arange(channels)[None, :]
+    edge = (rolled[rows, cols, before] + rolled[rows, cols, join]) / 2
+    rolled = rolled.at[rows, cols, before].set(
+        jnp.where(mask, edge, rolled[rows, cols, before])
+    )
+    rolled = rolled.at[rows, cols, join].set(
+        jnp.where(mask, edge, rolled[rows, cols, join])
+    )
     return jnp.swapaxes(rolled, -1, -2)
 
 
 def moving_average(X: Array, k: float, *, key: PRNGKeyArray):
-    l = X.shape[2]
-    a = 1 / 30 if l >= 30 else 1.0
+    l = X.shape[1]
+    a = 1 / 3 if l >= 30 else 1.0
 
-    win_size = jnp.round(a * l * k + 1).astype(jnp.int32)
+    win_size = int(round(a * l * k + 1))
 
     win_size = min(win_size, l)
 
@@ -207,14 +218,8 @@ def moving_average(X: Array, k: float, *, key: PRNGKeyArray):
 
 
 def salt_pepper(X: Array, k: float, *, key: PRNGKeyArray):
-    subkey1, subkey2 = jax.random.split(key)
-
-    ones = jr.bernoulli(subkey1, p=k / 2, shape=X.shape)
-    zeros = jr.bernoulli(subkey2, p=k / 2, shape=X.shape)
-
-    X = jnp.where(~ones, X, 1.0)
-    X = jnp.where(~zeros, X, 0.0)
-    return X
+    draws = jr.uniform(key, shape=X.shape)
+    return jnp.where(draws < k / 2, 0.0, jnp.where(draws < k, 1.0, X))
 
 
 def _stl_one(x, period):
@@ -235,17 +240,15 @@ def stl_decompose(X: Array, period=12, n_jobs=-1):
 
 
 def stl_recombine(t, s, r, k, *, key):
-    u = jax.random.uniform(key, (3,), minval=-1, maxval=1) * k + 1
-    return u[0] * s + u[1] * t + u[2] * r
+    u = jax.random.uniform(key, (t.shape[0], 1, t.shape[2], 3),
+                           minval=-1, maxval=1) * k + 1
+    return u[..., 0] * s + u[..., 1] * t + u[..., 2] * r
 
 
 def wavelet(X: Array, k: float, *, key: PRNGKeyArray):
     def _trans(chan):
-        coeffs = wt.wavedec2(chan, wavelet="db4", level=1)
-
-        modified_coef = [coeffs[0] * k] + list(coeffs[1:])
-
-        rec = wt.waverec2(modified_coef, wavelet="db4")
+        coarse, detail = wt.dwt(chan, "db4")
+        rec = wt.idwt((1 - k) * coarse, detail, "db4")
         return rec[: chan.shape[0]]
 
-    return jax.vmap(_trans, in_axes=-1, out_axes=-1)(X)
+    return jax.vmap(jax.vmap(_trans, in_axes=1, out_axes=1))(X)

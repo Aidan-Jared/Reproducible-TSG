@@ -1,25 +1,9 @@
-import json
 import os
-import os.path
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from src.evaluate.utils import *
-
 from .generators import *
-
-eval_metrics = {
-    "MDD": jax.tree_util.Partial(mdd, n_bins=50),
-    "ACD": jax.tree_util.Partial(acd, max_lag=64),
-    "SD": sd,
-    "KD": kd,
-    "autocorrelation": jax.tree_util.Partial(autocorrelation, max_lag=4),
-    "ED": ed,
-    "DTW": dtw,
-    "acs": acs,
-}
 
 UNARY = {
     "just_copy_shuffle": just_copy_shuffle,
@@ -40,14 +24,6 @@ BINARY = {
 }
 
 
-@eqx.filter_jit  # fn is a function, so it is treated as static
-def sweep(fn, args, kappas, key, batch_size=4):
-    keys = jax.random.split(key, kappas.shape[0])
-    body = lambda a: fn(*args, a[0], key=a[1])
-    # lax.map in chunks: vmap over K materialises K copies of the data at once
-    return jax.lax.map(body, (kappas, keys), batch_size=batch_size)
-
-
 def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
     os.makedirs(dir, exist_ok=True)
     base = jax.random.PRNGKey(seed)
@@ -57,43 +33,40 @@ def generate_all(X, X_syn, model, kappas, dir, seed, overwrite=False, **kwargs):
         **{n: (f, (X, X_syn)) for n, f in BINARY.items()},
     }
 
-    def save(name, arr, kappas):
-        for i in range(arr.shape[0]):
-            jnp.save(
-                os.path.join(dir, f"{name}_k_{kappas[i].item()}_seed_{seed}.npy"),
-                jnp.asarray(arr[i]),
-            )
+    def save(name, arr, k):
+        path = os.path.join(dir, f"{name}_k_{k.item()}_seed_{seed}.npy")
+        tmp = path + ".part"
+        with open(tmp, "wb") as file:
+            jnp.save(file, jnp.asarray(arr))
+        os.replace(tmp, path)
 
     for j, (name, (fn, args)) in enumerate(methods.items()):
         fname = f"{name}_{model}" if name in BINARY else name
-        if os.path.exists(os.path.join(dir, f"{fname}.npy")) and not overwrite:
-            continue
         key = jax.random.fold_in(base, j)
-        try:
-            out = sweep(fn, args, kappas, key)  # (K, N, T, F)
-        except Exception as e:  # not traceable (wavelet, etc.)
-            ks = jax.random.split(key, len(kappas))
-            out = jnp.stack([fn(*args, float(k), key=kk) for k, kk in zip(kappas, ks)])
-        save(fname, out, kappas)
+        keys = jax.random.split(key, len(kappas))
+        for k, subkey in zip(kappas, keys):
+            path = os.path.join(dir, f"{fname}_k_{k.item()}_seed_{seed}.npy")
+            if os.path.exists(path) and not overwrite:
+                continue
+            out = fn(*args, float(k), key=subkey)
+            save(fname, out, k)
 
-    # STL: decompose once (slow, CPU), then only the recombination is swept
-    stl_path = os.path.join(dir, "stl.npy")
-    if overwrite or not os.path.exists(stl_path):
-        t, s, r = stl_decompose(X)
-        out = sweep(
-            stl_recombine, (t, s, r), kappas, jax.random.fold_in(base, len(methods))
+    # STL: decompose once (slow, CPU), then recombine each intensity
+    stl_key = jax.random.fold_in(base, len(methods))
+    stl_keys = jax.random.split(stl_key, len(kappas))
+    missing = [
+        (k, subkey)
+        for k, subkey in zip(kappas, stl_keys)
+        if overwrite or not os.path.exists(
+            os.path.join(dir, f"stl_k_{k.item()}_seed_{seed}.npy")
         )
-        save("stl", out, kappas)
+    ]
+    if missing:
+        t, s, r = stl_decompose(X)
+        for k, subkey in missing:
+            save("stl", stl_recombine(t, s, r, float(k), key=subkey), k)
 
 
-def eval_psuedo(X: Array, X_syn: Array, fname: str, *, key: PRNGKeyArray):
-    results = {}
-    for j, (metric, fn) in enumerate(eval_metrics.items()):
-        res = jax.vmap(fn, in_axes=(None, 0))(X, X_syn).tolist()
-        results[fname] = {metric: res}
-    return results
-
-
-def run_generators(X: Array, X_syn: Array, eval=True, **kwargs):
+def run_generators(X: Array, X_syn: Array, **kwargs):
     kappas = jnp.linspace(0.0, 1.0, kwargs["steps"])
     generate_all(X, X_syn, kappas=kappas, **kwargs)
