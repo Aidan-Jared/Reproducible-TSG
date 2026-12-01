@@ -22,7 +22,7 @@ def save_json(path, value):
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN"}
+    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model", choices=models)

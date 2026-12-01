@@ -11,7 +11,7 @@ from src.evaluate.utils.model_based_metrics import ts2vec_metrics
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN"}
+    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model", choices=models)
