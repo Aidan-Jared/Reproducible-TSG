@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jaxwavelets as wt
+import numpy as np
 from jaxtyping import Array, PRNGKeyArray
 from joblib import Parallel, delayed
 from statsmodels.tsa.seasonal import STL
@@ -227,16 +228,17 @@ def _stl_one(x, period):
     return r.trend, r.seasonal, r.resid
 
 
+def _stl_window(x, period):
+    out = [_stl_one(x[:, c], period) for c in range(x.shape[1])]
+    return tuple(np.stack([o[i] for o in out], axis=-1) for i in range(3))
+
+
 def stl_decompose(X: Array, period=12, n_jobs=-1):
-    N, T, F = X.shape
+    data = np.asarray(X)
     out = Parallel(n_jobs=n_jobs)(
-        delayed(_stl_one)(X[b, :, c], period) for b in range(N) for c in range(F)
+        delayed(_stl_window)(data[b], period) for b in range(data.shape[0])
     )
-    t, s, r = (
-        jnp.stack([o[i] for o in out]).reshape(N, F, T).transpose(0, 2, 1)
-        for i in range(3)
-    )
-    return t, s, r
+    return tuple(jnp.asarray(np.stack([o[i] for o in out])) for i in range(3))
 
 
 def stl_recombine(t, s, r, k, *, key):
