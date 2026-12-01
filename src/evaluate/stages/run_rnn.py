@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import jax
@@ -14,8 +15,11 @@ def main():
     models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
-    parser.add_argument("model", choices=models)
+    parser.add_argument("model")
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", args.model):
+        parser.error("Invalid evaluation case name")
+    models.setdefault(args.model, f"{args.model}_seed")
 
     root = Path(__file__).resolve().parents[3]
     files = [
