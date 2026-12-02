@@ -45,3 +45,19 @@ The currently implemented models and the original source code
 <!--| 2021 | Fourier Flow     | Flow      | general TS                    | https://github.com/ahmedmalaa/Fourier-flows                  |-->
 <!--| 2019 | ODE-RNN          | ODE + RNN | irregular TS                  | https://github.com/YuliaRubanova/latent_ode                  |
 | 2023 | LS4              | ODE + VAE | general (w/ forecasting) TS   | https://github.com/alexzhou907/ls4                           |-->
+
+
+## Datasets
+
+| Dataset     | $R$   | $l$  | $N$  | Domain     | Link                                                       |
+| ----------- | ----- | ---- | ---- | ---------- | ------------------------------------------------------------------- |
+| DLG         | 246   | 14   | 20   | Traffic    | http://archive.ics.uci.edu/dataset/157/dodgers+loop+sensor          |
+| Stock       | 3294  | 24   | 6    | Financial  | https://finance.yahoo.com/quote/GOOG/history?p=GOOG                 |
+| Stock Long  | 3204  | 125  | 6    | Financial  | https://finance.yahoo.com/quote/GOOG/history?p=GOOG                 |
+| Exchange    | 6715  | 125  | 8    | Financial  | https://github.com/laiguokun/multivariate-time-series-data          |
+| Energy      | 17739 | 24   | 28   | Appliances | http://archive.ics.uci.edu/dataset/374/appliances+energy+prediction |
+| Energy Long | 17649 | 125  | 28   | Appliances | http://archive.ics.uci.edu/dataset/374/appliances+energy+prediction |
+| EEG         | 13366 | 128  | 14   | Medical    | https://archive.ics.uci.edu/dataset/264/eeg+eye+state               |
+| HAPT        | 1514  | 128  | 6    | Medical    | https://archive.ics.uci.edu/dataset/341/smartphone+based+recognition+of+human+activities+and+postura+transitions |
+| Air         | 7731  | 168  | 6    | Sensor     | https://www.microsoft.com/en-us/research/project/urban-air/         |
+| Boiler      | 80935 | 192  | 11   | Industrial | https://github.com/DMIRLAB-Group/SASA/tree/main/datasets/Boiler     |
