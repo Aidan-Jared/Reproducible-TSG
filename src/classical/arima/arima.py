@@ -19,7 +19,7 @@ TRENDS = {0: ("n", "c"), 1: ("n", "t"), 2: ("n",)}
 
 def windows_to_series(windows: np.ndarray) -> np.ndarray:
     series = np.concatenate([windows[0], windows[1:, -1]])
-    assert np.allclose(windows[-1], series[-windows.shape[1]:])
+    assert np.allclose(windows[-1], series[-windows.shape[1] :])
     return series
 
 
@@ -61,6 +61,7 @@ def auto_arima(x: np.ndarray, max_p: int, max_q: int) -> ARIMAResults:
 class ChannelModel:
     def __init__(self, raw: np.ndarray, max_p: int, max_q: int):
         self.lmbda = boxcox(raw)[1] if raw.min() > 0 else 1.0
+        self.mean = raw.mean()
         self.res = auto_arima(self.transform(raw), max_p, max_q)
         assert np.allclose(self.inverse(self.transform(raw)), raw, rtol=1e-4)
 
@@ -76,12 +77,24 @@ class ChannelModel:
         y = np.maximum(y, bound + eps) if self.lmbda > 0 else np.minimum(y, bound - eps)
         return inv_boxcox(y, self.lmbda)
 
-    def simulate(self, anchors: np.ndarray, length: int, rng: np.random.Generator) -> np.ndarray:
+    def simulate(
+        self, anchors: np.ndarray, length: int, rng: np.random.Generator
+    ) -> np.ndarray:
         paths = np.empty((len(anchors), length))
         for i, t in enumerate(anchors):
             sim = self.res.simulate(length, anchor=int(t), rng=rng)
             paths[i] = self.inverse(np.asarray(sim))
         return paths
+
+    def simulate_from_mean(
+        self, n: int, length: int, rng: np.random.Generator
+    ) -> np.ndarray:
+        # a constant history makes all lagged differences and innovations zero, so every path starts at the mean
+        history = np.full(64, self.transform(np.array([self.mean]))[0])
+        sim = self.res.apply(history).simulate(
+            length, anchor="end", repetitions=n, rng=rng
+        )
+        return self.inverse(np.asarray(sim).reshape(length, n).T)
 
     def describe(self) -> str:
         p, d, q = self.res.model.order
@@ -89,7 +102,17 @@ class ChannelModel:
 
 
 class ARIMAGenerator:
-    def __init__(self, windows: np.ndarray, lo: np.ndarray, hi: np.ndarray, max_p: int, max_q: int):
+    def __init__(
+        self,
+        windows: np.ndarray,
+        lo: np.ndarray,
+        hi: np.ndarray,
+        max_p: int,
+        max_q: int,
+        start: str,
+    ):
+        assert start in ("anchor", "mean")
+        self.start = start
         self.seq_len = windows.shape[1]
         self.lo, self.hi = lo, hi
         raw = windows_to_series(windows) * (hi - lo + 1e-7) + lo
@@ -102,8 +125,14 @@ class ARIMAGenerator:
     def noise(self, key: PRNGKeyArray, n: int) -> Array:
         seed = int(jax.random.randint(key, (), 0, np.iinfo(np.int32).max))
         rng = np.random.default_rng(seed)
-        anchors = rng.integers(1, self.T + 1, size=n)
-        raw = np.stack([ch.simulate(anchors, self.seq_len, rng) for ch in self.channels], axis=-1)
+        if self.start == "anchor":
+            anchors = rng.integers(1, self.T + 1, size=n)
+            paths = [ch.simulate(anchors, self.seq_len, rng) for ch in self.channels]
+        else:
+            paths = [
+                ch.simulate_from_mean(n, self.seq_len, rng) for ch in self.channels
+            ]
+        raw = np.stack(paths, axis=-1)
         out = (raw - self.lo) / (self.hi - self.lo + 1e-7)
         assert out.shape == (n, self.seq_len, len(self.channels))
         assert np.isfinite(out).all()
@@ -121,6 +150,7 @@ def train_ARIMA(
     key: PRNGKeyArray,
     max_p: int = 5,
     max_q: int = 5,
+    start: str = "anchor",
     **kwargs,
 ) -> ARIMAGenerator:
     return ARIMAGenerator(
@@ -129,4 +159,5 @@ def train_ARIMA(
         np.asarray(train_ds.hi, dtype=np.float64),
         max_p,
         max_q,
+        start,
     )
