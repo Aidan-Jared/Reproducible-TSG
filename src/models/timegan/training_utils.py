@@ -1,29 +1,63 @@
-import os
-import sys
+"""Three-phase loss functions and JAX/Optax training pipeline for TimeGAN.
+
+Based on the paper:
+    Jinsung Yoon, Daniel Jarrett, and Mihaela van der Schaar,
+    "Time-series Generative Adversarial Networks,"
+    in *Advances in Neural Information Processing Systems (NeurIPS)*, vol. 32, 2019.
+    Link: https://papers.nips.cc/paper/2019/hash/c9efe5f26cd17ba6216bbe2a7d26d490-Abstract.html
+
+Loss weights, 3-stage training schedule (Embedding -> Supervisor -> Joint), and
+discriminator threshold heuristics adapted from:
+    https://github.com/jsyoon0823/TimeGAN
+"""
+
+from collections.abc import Callable
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, PRNGKeyArray
-from optax import adam, sigmoid_binary_cross_entropy
+from jaxtyping import Array, PRNGKeyArray, PyTree
+from optax import GradientTransformationExtraArgs, adam, sigmoid_binary_cross_entropy
 from tqdm import tqdm
 
 from src.models.utils import make_manager, restore, save
 from src.utils import Dataset, Sharding, dataloader
 
-sys.path.insert(0, os.getcwd())
-
 from .TimeGAN import RNNBlock, TimeGAN
 
 
-def discriminator_loss(Y_real: Array, Y_fake: Array, Y_fake_e: Array, gamma: int = 1):
+def discriminator_loss(
+    Y_real: Array, Y_fake: Array, Y_fake_e: Array, gamma: int = 1
+) -> Array:
+    """Computes the TimeGAN discriminator binary cross-entropy loss across real, supervised, and unsupervised sequences.
+
+    Args:
+        Y_real: Discriminator logits on real latent embeddings `H`.
+        Y_fake: Discriminator logits on supervised synthetic latent sequences `H_hat`.
+        Y_fake_e: Discriminator logits on unsupervised synthetic latent sequences `E_hat`.
+        gamma: Weighting factor for the unsupervised fake loss term (defaults to `1`).
+
+    Returns:
+        Scalar combined discriminator loss.
+    """
     real = jnp.mean(sigmoid_binary_cross_entropy(Y_real, jnp.ones_like(Y_real)))
     fake = jnp.mean(sigmoid_binary_cross_entropy(Y_fake, jnp.zeros_like(Y_fake)))
     fake_e = jnp.mean(sigmoid_binary_cross_entropy(Y_fake_e, jnp.zeros_like(Y_fake_e)))
     return real + fake + (gamma * fake_e)
 
 
-def moment_loss(x_hat: Array, x: Array):
+def moment_loss(x_hat: Array, x: Array) -> Array:
+    """Computes first- and second-moment matching loss between synthetic and real sequences.
+
+    Penalizes L1 differences in batch mean and standard deviation across time and features.
+
+    Args:
+        x_hat: Generated sequences of shape `(batch_size, seq_len, feat_dim)`.
+        x: Real sequences of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar sum of standard-deviation L1 error and mean L1 error.
+    """
     mean_hat = jnp.mean(x_hat, axis=0)
     var_hat = jnp.var(x_hat, axis=0)
     mean_x = jnp.mean(x, axis=0)
@@ -41,7 +75,21 @@ def gen_loss(
     Y_fake: Array,
     Y_fake_e: Array,
     gamma: int = 1,
-):
+) -> Array:
+    """Computes the composite TimeGAN generator loss (adversarial + stepwise supervised + moment matching).
+
+    Args:
+        X: Real input batch of shape `(batch_size, seq_len, feat_dim)`.
+        H: Embedded real latent sequences of shape `(batch_size, seq_len, hidden_size)`.
+        H_hat_s: One-step-ahead supervisor predictions on `H` of shape `(batch_size, seq_len, hidden_size)`.
+        X_hat: Reconstructed synthetic sequences of shape `(batch_size, seq_len, feat_dim)`.
+        Y_fake: Discriminator logits on supervised synthetic latent sequences `H_hat`.
+        Y_fake_e: Discriminator logits on unsupervised synthetic latent sequences `E_hat`.
+        gamma: Weighting factor for the unsupervised adversarial term (defaults to `1`).
+
+    Returns:
+        Scalar total generator loss `G_u + gamma * G_u_e + 100 * sqrt(G_s) + 100 * G_v`.
+    """
     # adv loss
     G_u = jnp.mean(
         sigmoid_binary_cross_entropy(
@@ -68,8 +116,16 @@ def gen_loss(
 def emb_loss1(
     X: Array,
     X_tilde: Array,
-):
+) -> Array:
+    """Computes Stage-1 autoencoder reconstruction loss ($10 \\sqrt{\\text{MSE}}$).
 
+    Args:
+        X: Real input sequences of shape `(batch_size, seq_len, feat_dim)`.
+        X_tilde: Autoencoder-reconstructed sequences of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar scaled root-mean-square reconstruction error.
+    """
     return 10 * jnp.sqrt(jnp.mean((X - X_tilde) ** 2))
 
 
@@ -77,23 +133,65 @@ def emb_loss2(
     X: Array,
     X_tilde: Array,
     G_s: Array,
-):
+) -> Array:
+    """Computes Stage-3 joint embedder/recovery loss combining reconstruction and supervised loss.
+
+    Args:
+        X: Real input sequences of shape `(batch_size, seq_len, feat_dim)`.
+        X_tilde: Reconstructed sequences of shape `(batch_size, seq_len, feat_dim)`.
+        G_s: Scalar stepwise supervised latent prediction MSE.
+
+    Returns:
+        Scalar joint embedding loss `emb_loss1(X, X_tilde) + 0.1 * G_s`.
+    """
     return emb_loss1(X, X_tilde) + 0.1 * G_s
 
 
-def emb_loss_fn(es, x):
+def emb_loss_fn(es, x) -> Array:
+    """Forward pass and loss evaluation for Stage-1 Embedder + Recovery pretraining.
+
+    Args:
+        es: Tuple `(emb, rec)` of Embedder and Recovery `RNNBlock` modules.
+        x: Batch of real time series of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar reconstruction loss from `emb_loss1`.
+    """
     emb, rec = es
     H = jax.vmap(emb)(x)
     X_tilde = jax.vmap(rec)(H)
     return emb_loss1(x, X_tilde)
 
-def sup_loss_fn(sup, emb, x):
+
+def sup_loss_fn(sup, emb, x) -> Array:
+    """Forward pass and one-step-ahead latent MSE loss for Stage-2 Supervisor pretraining.
+
+    Args:
+        sup: Supervisor `RNNBlock` module.
+        emb: Frozen Embedder `RNNBlock` module.
+        x: Batch of real time series of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar mean squared prediction error between `H[:, 1:]` and `H_hat_s[:, :-1]`.
+    """
     H = jax.vmap(emb)(x)
     H_hat_s = jax.vmap(sup)(H)
     return jnp.mean((H[:, 1:] - H_hat_s[:, :-1]) ** 2)
 
 
-def g_loss_fn(gs, rest, x, z, gamma=1):
+def g_loss_fn(gs, rest, x, z, gamma=1) -> Array:
+    """Forward pass and loss evaluation for joint Generator + Supervisor updates.
+
+    Args:
+        gs: Tuple `(gen, sup)` of trainable Generator and Supervisor modules.
+        rest: Tuple `(emb, rec, disc)` of frozen Embedder, Recovery, and Discriminator modules.
+        x: Batch of real time series of shape `(batch_size, seq_len, feat_dim)`.
+        z: Batch of uniform random noise of shape `(batch_size, seq_len, feat_dim)`.
+        gamma: Unsupervised adversarial loss weight.
+
+    Returns:
+        Scalar total generator loss from `gen_loss`.
+    """
     gen, sup = gs
     emb, rec, disc = rest
     H = jax.vmap(emb)(x)
@@ -106,7 +204,17 @@ def g_loss_fn(gs, rest, x, z, gamma=1):
     )
 
 
-def e_loss_fn(er, sup, x):
+def e_loss_fn(er, sup, x) -> Array:
+    """Forward pass and loss evaluation for joint Embedder + Recovery updates.
+
+    Args:
+        er: Tuple `(emb, rec)` of trainable Embedder and Recovery modules.
+        sup: Frozen Supervisor `RNNBlock` module.
+        x: Batch of real time series of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar joint embedding loss from `emb_loss2`.
+    """
     emb, rec = er
     H = jax.vmap(emb)(x)
     X_tilde = jax.vmap(rec)(H)
@@ -116,6 +224,18 @@ def e_loss_fn(er, sup, x):
 
 
 def d_loss_fn(disc, rest, x, z, gamma=1):
+    """Forward pass and loss evaluation for Discriminator updates.
+
+    Args:
+        disc: Trainable Discriminator `RNNBlock` module.
+        rest: Tuple `(emb, gen, sup)` of frozen Embedder, Generator, and Supervisor modules.
+        x: Batch of real time series of shape `(batch_size, seq_len, feat_dim)`.
+        z: Batch of uniform random noise of shape `(batch_size, seq_len, feat_dim)`.
+        gamma: Unsupervised adversarial loss weight.
+
+    Returns:
+        Scalar discriminator loss from `discriminator_loss`.
+    """
     emb, gen, sup = rest
     H = jax.vmap(emb)(x)
     E_hat = jax.vmap(gen)(z)
@@ -125,15 +245,41 @@ def d_loss_fn(disc, rest, x, z, gamma=1):
     )
 
 
-def make_step(loss_fn, optim, shard):
+def make_step(loss_fn, optim, shard) -> Callable:
+    """Constructs a JIT-compiled single-objective update function for Stage 1 or Stage 2.
+
+    Args:
+        loss_fn: Loss function accepting `(trainable, *args)`.
+        optim: Optax optimizer transformation.
+        shard: `Sharding` helper used to replicate updated parameters across devices.
+
+    Returns:
+        JIT-compiled step function `(trainable, opt_state, *args) -> (trainable, opt_state, loss)`.
+    """
     return eqx.filter_jit(
         lambda t, s, *a: apply_update(loss_fn, optim, shard, t, s, *a)
     )
 
 
-def make_joint_step(opt, shard):
+def make_joint_step(opt: GradientTransformationExtraArgs, shard: Sharding):
+    """Constructs the JIT-compiled Stage-3 joint adversarial and supervised training step.
+
+    Performs two consecutive `(Generator + Supervisor)` and `(Embedder + Recovery)` update
+    cycles followed by a conditional `Discriminator` update (skipped if discriminator loss
+    is already `<= 0.15`, matching Yoon et al., 2019).
+
+    Args:
+        opt: Shared Optax optimizer transformation.
+        shard: `Sharding` helper for multi-device parameter replication.
+
+    Returns:
+        JIT-compiled `joint(models, opt_states, d_l, xs, key)` step function.
+    """
+
     @eqx.filter_jit
-    def joint(models, opt_states, d_l, xs, key):
+    def joint(
+        models: PyTree, opt_states: PyTree, d_l: Callable, xs: Array, key: PRNGKeyArray
+    ) -> tuple[PyTree, PyTree, PyTree]:
         emb, rec, sup, gen, disc = models
         sR0, sS, sG, sR, sD = opt_states
 
@@ -168,11 +314,41 @@ def make_joint_step(opt, shard):
     return joint
 
 
-def init(optim, tree):
+def init(optim: PyTree, tree: PyTree) -> PyTree:
+    """Initializes an Optax optimizer state over the inexact array leaves of an Equinox PyTree.
+
+    Args:
+        optim: Optax optimizer transformation.
+        tree: Equinox module or tuple of modules to optimize.
+
+    Returns:
+        Initialized Optax optimizer state PyTree.
+    """
     return optim.init(eqx.filter(tree, eqx.is_inexact_array))
 
 
-def apply_update(loss_fn, optim, shard, trainable, opt_state, *args):
+def apply_update(
+    loss_fn: Callable,
+    optim: PyTree,
+    shard: Sharding,
+    trainable: PyTree,
+    opt_state: PyTree,
+    *args,
+) -> tuple[PyTree, PyTree, Array]:
+    """Computes value and gradients for `loss_fn`, applies Optax updates, and replicates state.
+
+    Args:
+        loss_fn: Objective function taking `(trainable, *args)` and returning a scalar loss.
+        optim: Optax optimizer transformation.
+        shard: `Sharding` helper for device replication.
+        trainable: Target Equinox module(s) being updated.
+        opt_state: Current Optax optimizer state for `trainable`.
+        *args: Additional positional arguments passed to `loss_fn`.
+
+    Returns:
+        A 3-tuple `(trainable, opt_state, loss)` with updated parameters, optimizer state,
+        and scalar loss value.
+    """
     loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable, *args)
     updates, opt_state = optim.update(
         grads, opt_state, eqx.filter(trainable, eqx.is_inexact_array)
@@ -192,12 +368,43 @@ def train_TimeGAN(
     seed: int,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> TimeGAN:
+    """Trains a TimeGAN model (Yoon et al., 2019) across its three sequential training phases.
+
+    Executes:
+        1. **Embedding phase** (`iterations` steps): Pretrains `emb` and `rec` on reconstruction loss.
+        2. **Supervisor phase** (`iterations` steps): Pretrains `sup` on one-step-ahead latent prediction.
+        3. **Joint phase** (`iterations` steps): Jointly trains `gen`, `sup`, `emb`, `rec`, and `disc`
+           with adversarial, supervised, and moment-matching objectives.
+
+    Supports Orbax checkpoint saving/resumption across all three stages and multi-device
+    data replication via `Sharding`.
+
+    Args:
+        train_ds: Training `Dataset` containing sequences of shape `(N, seq_len, feat_dim)`.
+        test_ds: Validation/test `Dataset` (accepted for trainer signature uniformity).
+        lr: Learning rate for the Adam optimizers across all sub-networks.
+        iterations: Number of optimization iterations per training stage (`3 * iterations` total).
+        print_every: Interval (in iterations) for saving checkpoints and updating progress bars.
+        seed: Integer random seed for deterministic infinite dataloader shuffling.
+        key: JAX PRNG key for initializing all five RNN sub-networks and sampling noise.
+        **kwargs: Training configuration dictionary requiring keys:
+            - `batch_size` (int): Mini-batch size for training steps.
+            - `hidden_size` (int): Recurrent hidden dimension and latent embedding width.
+            - `num_layers` (int): Number of stacked RNN layers (`sup` uses `max(1, num_layers - 1)`).
+            - `cell_type` (str): Recurrent cell type (`"gru"` or `"lstm"`).
+            - `dir` (str): Directory path for saving/restoring checkpoints.
+            - `every` (int): Checkpoint save frequency configuration.
+            - `keep` (int): Maximum number of checkpoints to retain.
+
+    Returns:
+        A `TimeGAN` inference module wrapping the trained `recovery`, `generator`, and
+        `supervisor` networks.
+    """
     keys = jax.random.split(key, 5)
     train = dataloader(
         train_ds, batch_size=kwargs["batch_size"], seed=seed, repeat=True
     )
-    # test = dataloader(test_ds, **kwargs)
     in_channels = train_ds._data.shape[-1]
     emb = RNNBlock(
         in_channels=in_channels,
@@ -265,9 +472,7 @@ def train_TimeGAN(
         "key": key,
     }
 
-    (state, start, it, meta) = restore(
-        mgr, state, it
-    )
+    (state, start, it, meta) = restore(mgr, state, it)
 
     shard = Sharding()
 
@@ -317,7 +522,7 @@ def train_TimeGAN(
                 save(
                     mgr,
                     i + 1,
-                    (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type] Melle: match the order of checkpoint initialisation ?
+                    (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
                     (sR0, sS, sG, sR, sD),
                     key,
                     it,
@@ -329,10 +534,6 @@ def train_TimeGAN(
 
     # ---- 3. joint ----
     if meta["stage"] == "joint" and start < 3 * iterations:
-        # g_step = make_step(g_loss_fn, opt, shard)
-        # e_step = make_step(e_loss_fn, opt, shard)
-        # d_step = make_step(d_loss_fn, opt, shard)
-        # d_eval = eqx.filter_jit(d_loss_fn)
         joint = make_joint_step(opt, shard)
         d_l = jnp.array(jnp.nan, dtype=jnp.float32)
         pbar = tqdm(
@@ -361,7 +562,7 @@ def train_TimeGAN(
         meta["done"] = True
         save(
             mgr,
-            3 * iterations +1,  #own identifier for last checkpoint
+            3 * iterations + 1,  # own identifier for last checkpoint
             (emb, rec, sup, gen, disc),  # ty: ignore[invalid-argument-type]
             (sR0, sS, sG, sR, sD),
             key,

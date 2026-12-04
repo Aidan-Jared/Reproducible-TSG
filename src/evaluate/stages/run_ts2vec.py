@@ -8,11 +8,16 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 
-from src.evaluate.utils.model_based_metrics import ts2vec_metrics
+from src.evaluate.utils import ts2vec_metrics
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
+    models = {
+        "timegan": "TimeGAN",
+        "timevae": "TimeVAE",
+        "ttsgan": "TTSGAN",
+        "diffusionts": "DiffusionTS",
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model")
@@ -25,7 +30,10 @@ def main():
     root = Path(__file__).resolve().parents[3]
     real_path = root / "data/ori" / args.dataset / f"{args.dataset}_train.npy"
     files = [
-        root / "results" / args.dataset / args.model
+        root
+        / "results"
+        / args.dataset
+        / args.model
         / f"{models[args.model]}_{seed}.npy"
         for seed in (1001, 1002, 1003)
     ]
@@ -34,7 +42,10 @@ def main():
             raise FileNotFoundError(path)
 
     output = (
-        root / "data/results" / args.dataset / "evaluation"
+        root
+        / "data/results"
+        / args.dataset
+        / "evaluation"
         / f"{args.model}_ts2vec_run_{args.run_index}.json"
     )
     temporary = output.with_suffix(".json.tmp")
@@ -55,8 +66,7 @@ def main():
         _, _, run_key = jax.random.split(run_key, 3)
 
     print(
-        f"TS2Vec evaluator run {args.run_index}; "
-        f"seed {int(seeds[args.run_index])}",
+        f"TS2Vec evaluator run {args.run_index}; seed {int(seeds[args.run_index])}",
         flush=True,
     )
     results = ts2vec_metrics(
@@ -73,7 +83,7 @@ def main():
         temporal_unit=0,
         max_train_length=3000,
         key=run_key,
-        run_seeds=seeds[args.run_index:args.run_index + 1],
+        run_seeds=seeds[args.run_index : args.run_index + 1],
     )
     results["synthetic_files"] = [path.name for path in files]
     results["evaluator_run_index"] = args.run_index

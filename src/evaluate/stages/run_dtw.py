@@ -23,7 +23,12 @@ def save_json(path, value):
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
+    models = {
+        "timegan": "TimeGAN",
+        "timevae": "TimeVAE",
+        "ttsgan": "TTSGAN",
+        "diffusionts": "DiffusionTS",
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model")
@@ -48,7 +53,10 @@ def main():
 
     for seed in (1001, 1002, 1003):
         source = (
-            root / "results" / args.dataset / args.model
+            root
+            / "results"
+            / args.dataset
+            / args.model
             / f"{models[args.model]}_{seed}.npy"
         )
         record = output_dir / f"{args.model}_dtw_{seed}.json"
@@ -60,7 +68,9 @@ def main():
 
         if record.exists():
             saved = json.loads(record.read_text())
-            if saved["synthetic_file"] != source.name or saved["n_samples"] != len(real):
+            if saved["synthetic_file"] != source.name or saved["n_samples"] != len(
+                real
+            ):
                 raise ValueError(f"Existing seed result does not match: {record}")
             score = saved["score"]
             if not math.isfinite(score):
@@ -70,10 +80,12 @@ def main():
             total = 0.0
             for start in range(0, len(real), batch_size):
                 end = min(start + batch_size, len(real))
-                value = float(batch_dtw(
-                    jnp.asarray(real[start:end]),
-                    jnp.asarray(synthetic[start:end]),
-                ))
+                value = float(
+                    batch_dtw(
+                        jnp.asarray(real[start:end]),
+                        jnp.asarray(synthetic[start:end]),
+                    )
+                )
                 if not math.isfinite(value):
                     raise ValueError(f"Non-finite DTW for {source}, batch {start}")
                 total += value * (end - start)
@@ -81,23 +93,29 @@ def main():
                     print(f"{source.name}: {end}/{len(real)}", flush=True)
 
             score = total / len(real)
-            save_json(record, {
-                "synthetic_file": source.name,
-                "n_samples": len(real),
-                "batch_size": batch_size,
-                "score": score,
-            })
+            save_json(
+                record,
+                {
+                    "synthetic_file": source.name,
+                    "n_samples": len(real),
+                    "batch_size": batch_size,
+                    "score": score,
+                },
+            )
             print(f"Saved {record}", flush=True)
 
         scores.append(score)
 
     values = jnp.asarray(scores)
-    save_json(output, {
-        "synthetic_files": names,
-        "DTW_per_generated_run": scores,
-        "DTW_mean": values.mean().item(),
-        "DTW_std": values.std().item(),
-    })
+    save_json(
+        output,
+        {
+            "synthetic_files": names,
+            "DTW_per_generated_run": scores,
+            "DTW_mean": values.mean().item(),
+            "DTW_std": values.std().item(),
+        },
+    )
     print(f"Saved {output}", flush=True)
 
 

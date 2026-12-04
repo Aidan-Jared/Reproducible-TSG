@@ -1,5 +1,14 @@
-import os
-import sys
+"""ELBO loss functions and JAX/Optax training loop for TimeVAE.
+
+Based on the paper:
+    Abhyuday Desai, Cynthia Freeman, Zuhui Wang, and Ian Beaver,
+    "TimeVAE: A Variational Auto-Encoder for Multivariate Time Series Generation,"
+    arXiv:2111.08095, 2021.
+    arXiv: https://arxiv.org/abs/2111.08095
+
+Loss formulation and training hyperparameters adapted from the official implementation:
+    https://github.com/abudesai/timeVAE
+"""
 
 import equinox as eqx
 import jax
@@ -11,36 +20,93 @@ from tqdm import tqdm
 from src.models.utils import make_manager, restore, save
 from src.utils import Dataset, Sharding, dataloader
 
-sys.path.insert(0, os.getcwd())
-
 from .timeVAE import TimeVAE
 
 
-def reconstruction_loss(X: Array, X_syn: Array):
+def reconstruction_loss(X: Array, X_syn: Array) -> Array:
+    """Computes the TimeVAE reconstruction loss combining element-wise and feature-mean SSE.
+
+    Sums the squared error across all time steps and features plus the squared error of
+    the feature-averaged temporal profile (`axis=2`), matching the reference TimeVAE loss.
+
+    Args:
+        X: Batch of ground-truth time series of shape `(batch_size, seq_len, feat_dim)`.
+        X_syn: Batch of reconstructed time series of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar summed reconstruction error across the batch.
+    """
     err = jnp.sum(jnp.pow(X - X_syn, 2))
     x_r = jnp.mean(X, axis=2)
     x_r_syn = jnp.mean(X_syn, axis=2)
     return err + jnp.sum(jnp.pow(x_r - x_r_syn, 2))
 
 
-def kl_loss(z_mean: Array, z_log_var: Array):
+def kl_loss(z_mean: Array, z_log_var: Array) -> Array:
+    """Computes the analytical KL divergence between the diagonal Gaussian posterior and $\\mathcal{N}(0, I)$.
+
+    Args:
+        z_mean: Batch of posterior means of shape `(batch_size, latent_dim)`.
+        z_log_var: Batch of posterior log-variances of shape `(batch_size, latent_dim)`.
+
+    Returns:
+        Scalar summed KL divergence across all latent dimensions and batch elements.
+    """
     kl = -0.5 * (1 + z_log_var - jnp.square(z_mean) - jnp.exp(z_log_var))
     return jnp.sum(jnp.sum(kl, axis=1))
 
 
-def loss(X: Array, X_syn: Array, z_mean: Array, z_log_var: Array, r_wt: float = 3.0):
+def loss(
+    X: Array, X_syn: Array, z_mean: Array, z_log_var: Array, r_wt: float = 3.0
+) -> Array:
+    """Computes the weighted negative ELBO objective for TimeVAE.
+
+    Args:
+        X: Ground-truth input batch of shape `(batch_size, seq_len, feat_dim)`.
+        X_syn: Reconstructed batch of shape `(batch_size, seq_len, feat_dim)`.
+        z_mean: Posterior means of shape `(batch_size, latent_dim)`.
+        z_log_var: Posterior log-variances of shape `(batch_size, latent_dim)`.
+        r_wt: Weighting factor applied to the reconstruction loss term (defaults to `3.0`).
+
+    Returns:
+        Scalar total loss `r_wt * reconstruction_loss + kl_loss`.
+    """
     rec = reconstruction_loss(X, X_syn)
     kl = kl_loss(z_mean, z_log_var)
     return r_wt * rec + kl
 
 
 @jax.tree_util.Partial(jax.vmap, in_axes=(None, 0, 0))
-def model_forward(model: TimeVAE, x: Array, key: PRNGKeyArray):
+def model_forward(
+    model: TimeVAE, x: Array, key: PRNGKeyArray
+) -> tuple[Array, Array, Array] | Array:
+    """Vectorizes a single-example `TimeVAE` forward pass over a mini-batch.
+
+    Args:
+        model: `TimeVAE` Equinox module.
+        x: Batched inputs of shape `(batch_size, ...)`.
+        key: Batch of JAX PRNG keys of shape `(batch_size, 2)`.
+
+    Returns:
+        Batched model outputs (`(x_syn, z_mean, z_log_var)` in training mode, or `x_syn`
+        in inference mode).
+    """
     return model(x, key=key)
 
 
 @jax.tree_util.Partial(eqx.filter_jit)
-def _step(model, x, keys, r_wt=3.0):
+def _step(model, x, keys, r_wt=3.0) -> Array:
+    """Evaluates the JIT-compiled TimeVAE batch loss for forward/validation passes.
+
+    Args:
+        model: `TimeVAE` instance.
+        x: Input mini-batch of shape `(batch_size, seq_len, feat_dim)`.
+        keys: Per-sample JAX PRNG keys of shape `(batch_size, 2)`.
+        r_wt: Reconstruction loss weight multiplier.
+
+    Returns:
+        Scalar weighted ELBO loss for the batch.
+    """
     x_syn, z_mean, z_log_var = model_forward(model, x, keys)
     return loss(x, x_syn, z_mean, z_log_var, r_wt)
 
@@ -53,7 +119,21 @@ def train_step(
     opt_state: PyTree,
     key: PRNGKeyArray,
     r_wt: float = 3.0,
-):
+) -> tuple[PyTree, Array, PyTree]:
+    """Executes one JIT-compiled gradient descent step for TimeVAE.
+
+    Args:
+        model: Current `TimeVAE` model.
+        x: Input mini-batch of shape `(batch_size, seq_len, feat_dim)`.
+        optim: Optax optimizer transformation (expects `value=loss` for plateau scheduling).
+        opt_state: Current Optax optimizer state.
+        key: JAX PRNG key split across the mini-batch for latent sampling.
+        r_wt: Reconstruction loss weight multiplier.
+
+    Returns:
+        A 3-tuple `(model, loss, opt_state)` containing the updated model, scalar batch loss,
+        and updated optimizer state.
+    """
     keys = jax.random.split(key, x.shape[0])
 
     loss, grads = eqx.filter_value_and_grad(_step)(model, x, keys, r_wt)
@@ -68,12 +148,36 @@ def train_TimeVAE(
     test_ds: Dataset,
     lr: float,
     epochs: int,
-    # print_every: int = 100,
     *,
     seed: int,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> TimeVAE:
+    """Trains a TimeVAE model (Desai et al., 2021) with checkpointing and multi-device sharding.
+
+    Initializes a convolutional `TimeVAE`, configures Adam with Reduce-on-Plateau learning
+    rate decay, restores from any existing Orbax checkpoint, trains across `epochs` while
+    logging train/test ELBO losses, and returns the model set to inference mode.
+
+    Args:
+        train_ds: Training `Dataset` containing sequences of shape `(N, seq_len, feat_dim)`.
+        test_ds: Validation/test `Dataset` evaluated at the end of each epoch.
+        lr: Initial Adam learning rate.
+        epochs: Total number of training epochs.
+        seed: Integer random seed for deterministic data loader shuffling.
+        key: JAX PRNG key for model initialization and latent sampling.
+        **kwargs: Training configuration dictionary requiring keys:
+            - `latent_dim` (int): Dimensionality of the VAE latent space.
+            - `hidden_layer_sizes` (list[int] | None): Channel widths for encoder/decoder blocks.
+            - `batch_size` (int): Mini-batch size for training and evaluation.
+            - `dir` (str): Directory path for saving/restoring checkpoints.
+            - `every` (int): Checkpoint save frequency in epochs.
+            - `keep` (int): Maximum number of checkpoints to retain.
+            - `r_wt` (float): Weighting factor for the reconstruction loss term.
+
+    Returns:
+        The trained `TimeVAE` module set to inference mode (`inference=True`).
+    """
     key, subkey = jax.random.split(key)
     seq_len = train_ds._data.shape[-2]
     feat_dim = train_ds._data.shape[-1]
@@ -84,7 +188,6 @@ def train_TimeVAE(
         hidden_sizes=kwargs["hidden_layer_sizes"],
         key=subkey,
     )
-    # model = eqx.nn.inference_mode(model, False)
 
     steps_per_epoch = train_ds._data.shape[0] // kwargs["batch_size"]
 
@@ -150,8 +253,14 @@ def train_TimeVAE(
     if not meta.get("done", False):
         meta["done"] = True
         save(
-            mgr, epochs + 1, model, opt_state, key, train_it,
-            force=True, **meta,
+            mgr,
+            epochs + 1,
+            model,
+            opt_state,
+            key,
+            train_it,
+            force=True,
+            **meta,
         )
     mgr.wait_until_finished()
     return eqx.nn.inference_mode(model, True)

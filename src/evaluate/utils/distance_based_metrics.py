@@ -1,6 +1,7 @@
-"""
-distance_based_metrics.py: handles evaluation metrics for distance. 
-Provides Euclidean distance, average cosine similarity, and mean dynamic time warping distance.
+"""Distance-based evaluation metrics for comparing real and synthetic time-series datasets.
+
+Implements pairwise Euclidean distance (`ed`), summary-feature average cosine similarity
+(`acs`), and dynamic programming Dynamic Time Warping distance (`dtw`) in JAX.
 """
 
 import jax
@@ -11,20 +12,30 @@ from .utils import _kur, _skew
 
 
 def ed(X: Array, X_syn: Array) -> Array:
-    """Calculate the mean Euclidean distance between real and synthetic series.
+    """Calculates the mean temporal Euclidean distance between paired real and synthetic series.
 
     Args:
-        X: Real time-series data.
-        X_syn: Synthetic time-series data.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
 
     Returns:
-        Mean Euclidean distance between real and synthetic data.
+        Scalar mean L2 norm along the temporal axis across samples and features.
     """
     return jnp.linalg.norm(X - X_syn, axis=1).mean()
 
 
-def _ts_features(x: Array):
-    """Extract statistical features from a multivariate time series."""
+def _ts_features(x: Array) -> Array:
+    """Extracts per-sample temporal summary statistics concatenated across channels.
+
+    Computes median, mean, standard deviation, variance, RMS, minimum, and maximum
+    along the temporal axis (`axis=1`) and flattens across features.
+
+    Args:
+        x: Time-series batch of shape `(num_samples, seq_len, feat_dim)`.
+
+    Returns:
+        Feature matrix of shape `(num_samples, 7 * feat_dim)`.
+    """
     # (skew, kurt) = _skew(x), _kur(x)
 
     return jnp.concatenate(
@@ -41,19 +52,44 @@ def _ts_features(x: Array):
     )
 
 
-def acs(X: Array, X_syn: Array):
-    """Calculates mean cosine similarity across all real-synthetic series pairs."""
+def acs(X: Array, X_syn: Array) -> Array:
+    """Calculates the average cosine similarity between real and synthetic summary feature vectors.
+
+    Normalizes per-sample summary vectors (`_ts_features`) to unit L2 norm and computes the
+    dot product of their dataset-level means (equivalent to the mean pairwise cosine similarity).
+
+    Args:
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar average cosine similarity in `[-1.0, 1.0]`.
+    """
     real = _ts_features(X)
     synthetic = _ts_features(X_syn)
 
     real_unit = real / jnp.maximum(jnp.linalg.norm(real, axis=1, keepdims=True), 1e-8)
-    synthetic_unit = synthetic / jnp.maximum(jnp.linalg.norm(synthetic, axis=1, keepdims=True), 1e-8)
+    synthetic_unit = synthetic / jnp.maximum(
+        jnp.linalg.norm(synthetic, axis=1, keepdims=True), 1e-8
+    )
 
     return jnp.dot(real_unit.mean(axis=0), synthetic_unit.mean(axis=0))
 
 
-def dtw(X, X_syn):
-    """Calculates mean dynamic time warping distance."""
+def dtw(X: Array, X_syn: Array) -> Array:
+    """Calculates the mean Dynamic Time Warping (DTW) distance between paired sequences.
+
+    Vectorizes a JAX `lax.scan` dynamic programming solver with optional Sakoe-Chiba
+    band constraints over aligned pairs `(X[i], X_syn[i])`.
+
+    Args:
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+
+    Returns:
+        Scalar mean DTW distance across all sample pairs.
+    """
+
     def _dtw(s1: Array, s2: Array, window=None, penalty=0.0):
         s1 = s1.reshape(s1.shape[0], -1)
         s2 = s2.reshape(s2.shape[0], -1)

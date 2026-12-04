@@ -12,7 +12,12 @@ from src.evaluate.utils.model_based_metrics import rnn_models
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
+    models = {
+        "timegan": "TimeGAN",
+        "timevae": "TimeVAE",
+        "ttsgan": "TTSGAN",
+        "diffusionts": "DiffusionTS",
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model")
@@ -23,7 +28,10 @@ def main():
 
     root = Path(__file__).resolve().parents[3]
     files = [
-        root / "results" / args.dataset / args.model
+        root
+        / "results"
+        / args.dataset
+        / args.model
         / f"{models[args.model]}_{seed}.npy"
         for seed in (1001, 1002, 1003)
     ]
@@ -33,7 +41,10 @@ def main():
             raise FileNotFoundError(path)
 
     output = (
-        root / "data/results" / args.dataset / "evaluation"
+        root
+        / "data/results"
+        / args.dataset
+        / "evaluation"
         / f"{args.model}_rnn_evaluation.json"
     )
     temporary = output.with_suffix(".json.tmp")

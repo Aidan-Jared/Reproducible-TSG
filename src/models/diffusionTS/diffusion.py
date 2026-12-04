@@ -1,3 +1,15 @@
+"""JAX/Equinox implementation of Diffusion-TS (Interpretable Diffusion for Time Series Generation).
+
+Based on the paper:
+    Xinyu Yuan and Yan Qiao,
+    "Diffusion-TS: Interpretable Diffusion for General Time Series Generation,"
+    in *International Conference on Learning Representations (ICLR)*, 2024.
+    arXiv: https://arxiv.org/abs/2403.01742
+
+Adapted from the official PyTorch implementation:
+    https://github.com/Y-debug-sys/Diffusion-TS
+"""
+
 import math
 from collections.abc import Callable
 
@@ -12,6 +24,18 @@ from .model_utils import AdaLayerNorm, Conv_MLP, LearnablePosEncoding, series_de
 
 
 class TrendBlock(eqx.Module):
+    """Polynomial trend synthesis block from Diffusion-TS (Yuan & Qiao, 2024).
+
+    Projects hidden representations onto a fixed low-degree polynomial basis
+    $(t, t^2, t^3)$ over normalized time steps to produce smooth interpretable trends.
+
+    Attributes:
+        conv1: Temporal 1D convolution mapping `in_dim` time steps to `trend_poly=3` coefficients.
+        conv2: Feature 1D convolution mapping `in_feat` channels to `out_feat` channels.
+        poly_space: Fixed polynomial basis matrix of shape `(3, out_dim)`.
+        act: Activation function applied after `conv1`.
+    """
+
     conv1: nn.Conv1d
     conv2: nn.Conv1d
     poly_space: Array
@@ -27,6 +51,16 @@ class TrendBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the TrendBlock module.
+
+        Args:
+            in_dim: Input temporal sequence length (`seq_len`).
+            out_dim: Output temporal sequence length (`seq_len`).
+            in_feat: Input embedding/feature dimension (`d_model`).
+            out_feat: Output time-series feature dimension (`n_feat`).
+            act: Activation callable (e.g., `jax.nn.gelu`).
+            key: JAX PRNG key for initializing convolutional layers.
+        """
         trend_poly = 3
         k1, k2 = jax.random.split(key)
         self.conv1 = nn.Conv1d(
@@ -54,6 +88,14 @@ class TrendBlock(eqx.Module):
         )
 
     def __call__(self, x: Array) -> Array:
+        """Synthesizes the polynomial trend component from decoder representations.
+
+        Args:
+            x: Input sequence array of shape `(in_dim, in_feat)`.
+
+        Returns:
+            Synthesized trend array of shape `(out_dim, out_feat)`.
+        """
         x = self.conv1(x)
         x = self.act(x).T
         x = self.conv2(x)  # .T
@@ -62,29 +104,75 @@ class TrendBlock(eqx.Module):
 
 
 class MovingBlock(eqx.Module):
+    """Adaptive moving-average series decomposition wrapper.
+
+    Attributes:
+        decomp: `series_decomp` instance configured with kernel size `clamp(out_dim // 4, 4, 24)`.
+    """
+
     decomp: series_decomp
 
     def __init__(self, out_dim: int):
+        """Initializes the MovingBlock module.
+
+        Args:
+            out_dim: Temporal sequence length used to compute the moving average window.
+        """
         size = max(min(int(out_dim / 4), 24), 4)
 
         self.decomp = series_decomp(size)
 
     def __call__(self, x: Array) -> tuple[Array, Array]:
+        """Splits `x` into seasonal residual and moving-average trend components.
+
+        Args:
+            x: Input sequence array of shape `(seq_len, feat_dim)`.
+
+        Returns:
+            Tuple `(seasonal, trend_vals)` each of shape `(seq_len, feat_dim)`.
+        """
         x, trend_vals = self.decomp(x)
         return x, trend_vals
 
 
 class FourierLayer(eqx.Module):
+    """Fourier-based seasonal synthesis layer selecting dominant top-k frequency modes.
+
+    Transforms inputs via real FFT, retains the `int(factor * log(L))` highest-magnitude
+    frequencies per channel, and reconstructs periodic components via inverse cosine synthesis.
+
+    Attributes:
+        d_model: Model embedding dimension.
+        low_freq: Lowest frequency bin index retained (skips DC component when `1`).
+        factor: Multiplier scaling the number of selected top-k frequency components.
+    """
+
     d_model: int = eqx.field(static=True)
     low_freq: int = eqx.field(static=True)
     factor: int = eqx.field(static=True)
 
     def __init__(self, d_model: int, low_freq: int = 1, factor: int = 1):
+        """Initializes the FourierLayer module.
+
+        Args:
+            d_model: Embedding dimension of the sequence.
+            low_freq: Starting frequency bin index (default `1` excludes DC offset).
+            factor: Logarithmic scaling factor for top-k frequency selection.
+        """
         self.d_model = d_model
         self.low_freq = low_freq
         self.factor = factor
 
     def topk(self, x_freq: Array) -> tuple[Array, tuple[Array, Array]]:
+        """Selects the top-k highest-amplitude Fourier coefficients per feature channel.
+
+        Args:
+            x_freq: Complex FFT spectrum of shape `(num_freqs, d_model)`.
+
+        Returns:
+            A 2-tuple `(top_x_freq, (row_idx, col_idx))` containing the filtered spectrum
+            of shape `(k, d_model)` and its 2D gather indices.
+        """
         l = x_freq.shape[0]
         topk = int(self.factor * math.log(l))
         _, idx = jnp.top_k(jnp.abs(x_freq), topk, axis=0, mode="largest", sorted=True)
@@ -96,6 +184,16 @@ class FourierLayer(eqx.Module):
         return x_freq, (idx, col_idx)
 
     def extrapolate(self, x_freq: Array, f: Array, t: int) -> Array:
+        """Reconstructs time-domain periodic signals from selected complex Fourier modes.
+
+        Args:
+            x_freq: Selected complex Fourier coefficients of shape `(k, d_model)`.
+            f: Corresponding normalized frequencies of shape `(k, 1, d_model)`.
+            t: Target temporal sequence length.
+
+        Returns:
+            Synthesized seasonal time-domain signal of shape `(t, d_model)`.
+        """
         x_freq = jnp.concatenate([x_freq, x_freq.conj()], axis=0)
         f = jnp.concatenate([f, -f], axis=0)
         t_a = rearrange(jnp.arange(t, dtype=jnp.float32), "t -> () t ()")
@@ -108,6 +206,14 @@ class FourierLayer(eqx.Module):
         return reduce(x_time, "f t d -> t d", "sum")
 
     def __call__(self, x: Array) -> Array:
+        """Extracts dominant periodic components from `x` via FFT filtering.
+
+        Args:
+            x: Input sequence array of shape `(seq_len, d_model)`.
+
+        Returns:
+            Seasonal component array of shape `(seq_len, d_model)`.
+        """
         t, d = x.shape
         x_freq = jnp.fft.rfft(x, axis=0)
 
@@ -127,12 +233,29 @@ class FourierLayer(eqx.Module):
 
 
 class SeasonBlock(eqx.Module):
+    """Fixed harmonic Fourier basis seasonal synthesis block.
+
+    Projects sequence activations onto precomputed sine and cosine harmonics via a 1x1 convolution.
+
+    Attributes:
+        season: 1x1 `nn.Conv1d` mapping temporal channels to harmonic coefficients.
+        poly_space: Fixed sine/cosine basis matrix of shape `(season_poly, out_dim)`.
+    """
+
     season: nn.Conv1d
     poly_space: Array
 
     def __init__(
         self, in_dim: int, out_dim: int, factor: int = 1, *, key: PRNGKeyArray
     ):
+        """Initializes the SeasonBlock module.
+
+        Args:
+            in_dim: Input temporal sequence length.
+            out_dim: Output temporal sequence length.
+            factor: Multiplier controlling the number of Fourier harmonics.
+            key: JAX PRNG key for initializing the 1x1 convolution.
+        """
         season_poly = factor * min(32, int(out_dim // 2))
 
         self.season = nn.Conv1d(
@@ -161,13 +284,36 @@ class SeasonBlock(eqx.Module):
         self.poly_space = jax.lax.stop_gradient(jnp.concat([s1, s2]))
 
     def __call__(self, input: Array):
+        """Synthesizes seasonal signals using fixed sine/cosine basis functions.
+
+        Args:
+            input: Input sequence array of shape `(in_dim, feat_dim)`.
+
+        Returns:
+            Seasonal signal array of shape `(out_dim, feat_dim)`.
+        """
         x = self.season(input)
-        season_val = jnp.matmul(jnp.transpose(x, (0, 1)), jax.lax.stop_gradient(self.poly_space))
+        season_val = jnp.matmul(
+            jnp.transpose(x, (0, 1)), jax.lax.stop_gradient(self.poly_space)
+        )
 
         return jnp.transpose(season_val, (0, 1))
 
 
 class FullAttention(eqx.Module):
+    """Multi-head scaled dot-product self-attention returning both output and mean attention weights.
+
+    Attributes:
+        key: Linear projection for attention keys.
+        query: Linear projection for attention queries.
+        value: Linear projection for attention values.
+        attn_drop: Dropout layer applied to attention weights.
+        resid_drop: Dropout layer applied to the output projection.
+        proj: Output linear projection layer.
+        n_head: Number of parallel attention heads.
+        inference: Flag controlling dropout behavior.
+    """
+
     key: nn.Linear
     query: nn.Linear
     value: nn.Linear
@@ -186,6 +332,15 @@ class FullAttention(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the FullAttention module.
+
+        Args:
+            n_embd: Total token embedding dimension.
+            n_head: Number of attention heads.
+            attn_p: Dropout probability applied to attention weights.
+            resid_p: Dropout probability applied to the output projection.
+            key: JAX PRNG key for initializing linear layers.
+        """
         self.inference = False
         keys = jax.random.split(key, 4)
         self.key = nn.Linear(n_embd, n_embd, key=keys[0])
@@ -200,6 +355,16 @@ class FullAttention(eqx.Module):
         self.n_head = n_head
 
     def __call__(self, x: Array, *, key: PRNGKeyArray) -> tuple[Array, Array]:
+        """Computes multi-head self-attention.
+
+        Args:
+            x: Input sequence array of shape `(seq_len, n_embd)`.
+            key: JAX PRNG key split between attention and residual dropout.
+
+        Returns:
+            A 2-tuple `(y, att)` where `y` is the attended output of shape `(seq_len, n_embd)`
+            and `att` is the head-averaged attention matrix of shape `(seq_len, seq_len)`.
+        """
         k1, k2 = jax.random.split(key)
         T, C = x.shape
 
@@ -239,6 +404,19 @@ class FullAttention(eqx.Module):
 
 
 class CrossAttention(eqx.Module):
+    """Multi-head cross-attention attending from decoder queries to encoder keys/values.
+
+    Attributes:
+        key: Linear projection mapping `condition_embd` to `n_embd` keys.
+        query: Linear projection mapping `n_embd` queries.
+        value: Linear projection mapping `condition_embd` to `n_embd` values.
+        attn_drop: Dropout layer applied to cross-attention weights.
+        resid_drop: Dropout layer applied to the output projection.
+        proj: Output linear projection layer.
+        n_head: Number of parallel attention heads.
+        inference: Flag controlling dropout behavior.
+    """
+
     key: nn.Linear
     query: nn.Linear
     value: nn.Linear
@@ -258,6 +436,16 @@ class CrossAttention(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the CrossAttention module.
+
+        Args:
+            n_embd: Decoder query/output embedding dimension.
+            condition_embd: Encoder conditioning embedding dimension.
+            n_head: Number of attention heads.
+            attn_p: Dropout probability applied to attention weights.
+            resid_p: Dropout probability applied to output projection.
+            key: JAX PRNG key for initializing linear layers.
+        """
         self.inference = False
         keys = jax.random.split(key, 4)
         self.key = nn.Linear(condition_embd, n_embd, key=keys[0])
@@ -274,6 +462,17 @@ class CrossAttention(eqx.Module):
     def __call__(
         self, x: Array, encoder_output: Array, *, key: PRNGKeyArray
     ) -> tuple[Array, Array]:
+        """Computes multi-head cross-attention between `x` and `encoder_output`.
+
+        Args:
+            x: Decoder query sequence of shape `(T, n_embd)`.
+            encoder_output: Encoder conditioning sequence of shape `(T_E, condition_embd)`.
+            key: JAX PRNG key split between attention and residual dropout.
+
+        Returns:
+            A 2-tuple `(y, att)` where `y` has shape `(T, n_embd)` and `att` is the
+            head-averaged cross-attention matrix of shape `(T, T_E)`.
+        """
         k1, k2 = jax.random.split(key)
 
         T, C = x.shape
@@ -316,6 +515,17 @@ class CrossAttention(eqx.Module):
 
 
 class EncoderBlock(eqx.Module):
+    """Timestep-conditioned Transformer encoder block using AdaLayerNorm.
+
+    Attributes:
+        attn: Multi-head self-attention layer.
+        ln1: `AdaLayerNorm` modulated by diffusion timestep `t`.
+        ln2: Standard `nn.LayerNorm` preceding the feed-forward MLP.
+        fc1: MLP expansion linear layer.
+        fc2: MLP contraction linear layer.
+        drop: Residual dropout layer.
+    """
+
     attn: FullAttention
     ln1: AdaLayerNorm
     ln2: nn.LayerNorm
@@ -333,6 +543,16 @@ class EncoderBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the EncoderBlock module.
+
+        Args:
+            n_emb: Token embedding dimension.
+            n_head: Number of self-attention heads.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_times: Hidden expansion multiplier for the feed-forward network.
+            key: JAX PRNG key for initializing sub-layers.
+        """
         keys = jax.random.split(key, 4)
         self.ln1 = AdaLayerNorm(n_emb, key=keys[0])
 
@@ -352,6 +572,18 @@ class EncoderBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ) -> tuple[Array, Array]:
+        """Forward pass through AdaLN self-attention and GELU MLP with residual connections.
+
+        Args:
+            x: Input sequence array of shape `(seq_len, n_emb)`.
+            timestep: Diffusion timestep `t`.
+            label_emb: Optional class/condition embedding.
+            key: JAX PRNG key split between attention and MLP dropout.
+
+        Returns:
+            A 2-tuple `(out, att)` containing the updated sequence of shape `(seq_len, n_emb)`
+            and attention weights of shape `(seq_len, seq_len)`.
+        """
         k1, k2 = jax.random.split(key)
         a, att = self.attn(self.ln1(x, timestep, label_emb), key=k1)
         out = x + a
@@ -366,6 +598,13 @@ class EncoderBlock(eqx.Module):
 
 
 class Encoder(eqx.Module):
+    """Stack of `EncoderBlock` layers scanned efficiently via `jax.lax.scan`.
+
+    Attributes:
+        blocks: Vectorized PyTree of `EncoderBlock` parameters across `n_layers`.
+        inference: Flag controlling inference mode behavior.
+    """
+
     blocks: PyTree[EncoderBlock]
     inference: bool
 
@@ -380,6 +619,17 @@ class Encoder(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the vectorized Encoder stack.
+
+        Args:
+            n_layers: Number of stacked encoder blocks.
+            n_emb: Token embedding dimension.
+            n_head: Number of self-attention heads.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_times: MLP hidden expansion factor.
+            key: JAX PRNG key split across `n_layers`.
+        """
         keys = jax.random.split(key, n_layers)
         make_block = lambda k: EncoderBlock(
             n_emb, n_head, attn_p, resid_p, mlp_times, key=k
@@ -391,6 +641,17 @@ class Encoder(eqx.Module):
     def __call__(
         self, x: Array, t: Array, label_emb: Array | None = None, *, key: PRNGKeyArray
     ):
+        """Sequentially scans input tokens through all `n_layers` encoder blocks.
+
+        Args:
+            x: Input sequence array of shape `(seq_len, n_emb)`.
+            t: Diffusion timestep `t`.
+            label_emb: Optional conditioning embedding.
+            key: JAX PRNG key folded per layer index.
+
+        Returns:
+            Encoded sequence array of shape `(seq_len, n_emb)`.
+        """
         params, static = eqx.partition(self.blocks, eqx.is_array)
 
         def f(carry, _params):
@@ -412,6 +673,27 @@ class Encoder(eqx.Module):
 
 
 class DecoderBlock(eqx.Module):
+    """Interpretable decomposition decoder block from Diffusion-TS (Yuan & Qiao, 2024).
+
+    Combines AdaLN self-attention, encoder-decoder cross-attention, parallel polynomial
+    `TrendBlock` and `FourierLayer` seasonal branches, a residual MLP, and mean extraction.
+
+    Attributes:
+        ln1: `AdaLayerNorm` preceding self-attention.
+        ln2: `nn.LayerNorm` preceding the feed-forward MLP.
+        ln3: `AdaLayerNorm` preceding cross-attention.
+        attn1: Multi-head self-attention layer.
+        attn2: Multi-head cross-attention layer attending to encoder states.
+        trend: `TrendBlock` extracting smooth polynomial trend residuals.
+        seasonal: `FourierLayer` extracting dominant periodic components.
+        fc1: MLP expansion linear layer.
+        fc2: MLP contraction linear layer.
+        drop: Residual dropout layer.
+        proj: 1D convolution splitting sequence channels into trend and seasonal branches.
+        linear: Linear projection mapping block temporal mean to feature space.
+        inference: Flag controlling inference mode behavior.
+    """
+
     ln1: AdaLayerNorm
     ln2: nn.LayerNorm
     ln3: AdaLayerNorm
@@ -440,6 +722,19 @@ class DecoderBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the DecoderBlock module.
+
+        Args:
+            n_channel: Temporal sequence length (`seq_len`).
+            n_feat: Number of output time-series features/variables.
+            n_embd: Token embedding dimension.
+            n_head: Number of attention heads.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_hidden_times: MLP hidden expansion factor.
+            condition_dim: Encoder conditioning embedding dimension.
+            key: JAX PRNG key for initializing sub-layers.
+        """
         keys = jax.random.split(key, 9)
         self.inference = False
         self.ln1 = AdaLayerNorm(n_embd, key=keys[0])
@@ -474,7 +769,22 @@ class DecoderBlock(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Executes one interpretable decoder layer step.
 
+        Args:
+            x: Decoder hidden sequence of shape `(seq_len, n_embd)`.
+            encoder_output: Conditioning sequence from `Encoder` of shape `(seq_len, condition_dim)`.
+            timestep: Diffusion timestep `t`.
+            label_emb: Optional class/condition embedding.
+            key: JAX PRNG key split across attention and MLP dropout.
+
+        Returns:
+            A 4-tuple `(x_centered, mean_feat, trend, season)` containing:
+                - `x_centered`: Mean-centered hidden states of shape `(seq_len, n_embd)`.
+                - `mean_feat`: Projected temporal mean of shape `(n_feat,)`.
+                - `trend`: Layer trend estimate of shape `(seq_len, n_feat)`.
+                - `season`: Layer seasonal estimate in embedding space of shape `(seq_len, n_embd)`.
+        """
         k1, k2, k3 = jax.random.split(key, 3)
 
         a = self.ln1(x, timestep, label_emb)
@@ -509,6 +819,16 @@ class DecoderBlock(eqx.Module):
 
 
 class Decoder(eqx.Module):
+    """Stack of `DecoderBlock` layers accumulating trend, seasonal, and mean components.
+
+    Attributes:
+        blocks: Vectorized PyTree of `DecoderBlock` parameters across `n_layer`.
+        inference: Flag controlling inference mode behavior.
+        d_model: Hidden embedding dimension (`n_embd`).
+        n_feat: Output feature dimension.
+        n_layer: Number of stacked decoder layers.
+    """
+
     blocks: PyTree[EncoderBlock]
     inference: bool
     d_model: int = eqx.field(static=True)
@@ -529,6 +849,20 @@ class Decoder(eqx.Module):
         *,
         key: PRNGKeyArray,
     ):
+        """Initializes the vectorized Decoder stack.
+
+        Args:
+            n_channel: Temporal sequence length (`seq_len`).
+            n_feat: Number of output time-series features.
+            n_embd: Token embedding dimension.
+            n_head: Number of attention heads.
+            n_layer: Number of stacked decoder layers.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_times: MLP hidden expansion factor.
+            condition_dim: Encoder conditioning embedding dimension.
+            key: JAX PRNG key split across `n_layer`.
+        """
         self.inference = False
         self.d_model = n_embd
         self.n_feat = n_feat
@@ -558,7 +892,22 @@ class Decoder(eqx.Module):
         *,
         key: PRNGKeyArray,
     ) -> tuple[Array, Array, Array, Array]:
+        """Scans decoder inputs through all layers while summing trend and seasonal outputs.
 
+        Args:
+            x: Initial decoder sequence of shape `(seq_len, d_model)`.
+            t: Diffusion timestep `t`.
+            enc: Encoder output sequence of shape `(seq_len, condition_dim)`.
+            label_emb: Optional class/condition embedding.
+            key: JAX PRNG key folded per layer index.
+
+        Returns:
+            A 4-tuple `(x, mean, trend, season)` containing:
+                - `x`: Final residual hidden sequence of shape `(seq_len, d_model)`.
+                - `mean`: Per-layer extracted means of shape `(n_layer, n_feat)`.
+                - `trend`: Summed polynomial trend across layers of shape `(seq_len, n_feat)`.
+                - `season`: Summed seasonal embeddings across layers of shape `(seq_len, d_model)`.
+        """
         c = x.shape[0]
 
         season = jnp.zeros((c, self.d_model), dtype=jnp.float32)
@@ -590,6 +939,23 @@ class Decoder(eqx.Module):
 
 
 class Transformer(eqx.Module):
+    """Encoder-decoder denoising backbone for Diffusion-TS (Yuan & Qiao, 2024).
+
+    Predicts clean time series $x_0$ from noisy inputs $x_t$ at timestep $t$ by
+    explicitly disentangling trend, seasonal/Fourier, and residual error components.
+
+    Attributes:
+        emb: Input 1D convolutional embedding layer (`n_feat -> n_embd`).
+        inverse: Output 1D convolutional projection (`n_embd -> n_feat`).
+        combine_s: Circular 1D convolution projecting accumulated seasonal embeddings to `n_feat`.
+        combine_m: 1x1 convolution combining layer-wise means across `n_layer_dec`.
+        encoder: `Encoder` stack encoding noisy sequence representations.
+        pos_enc: Learnable positional encoding for encoder inputs.
+        decoder: Interpretable `Decoder` stack disentangling trend and seasonality.
+        pos_dec: Learnable positional encoding for decoder inputs.
+        inference: Flag controlling inference mode behavior.
+    """
+
     emb: Conv_MLP
     inverse: Conv_MLP
     combine_s: nn.Conv1d
@@ -618,6 +984,24 @@ class Transformer(eqx.Module):
         key: PRNGKeyArray,
         **kwargs,
     ):
+        """Initializes the Diffusion-TS Transformer denoising network.
+
+        Args:
+            n_feat: Number of time-series features/channels.
+            n_channel: Temporal sequence length (`seq_len`).
+            n_layer_enc: Number of encoder layers.
+            n_layer_dec: Number of decoder layers.
+            n_embd: Hidden embedding dimension.
+            n_heads: Number of attention heads.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_times: MLP hidden expansion factor.
+            max_len: Maximum sequence length for positional encodings.
+            conv_params: Optional `[kernel_size, padding]` for `combine_s`. Defaults to
+                `[1, 0]` for small sequences (`n_feat < 32 and n_channel < 64`) else `[5, 2]`.
+            key: JAX PRNG key for initializing all sub-modules.
+            **kwargs: Additional ignored keyword arguments.
+        """
         keys = jax.random.split(key, 8)
 
         self.emb = Conv_MLP(n_feat, n_embd, resid_p=resid_p, key=keys[0])
@@ -684,6 +1068,19 @@ class Transformer(eqx.Module):
         *,
         key: PRNGKeyArray,
     ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
+        """Denoises a noisy time series `x` at diffusion step `t` into trend and seasonal parts.
+
+        Args:
+            x: Noisy input sequence of shape `(seq_len, n_feat)`.
+            t: Diffusion timestep `t`.
+            return_res: If `True`, returns `(trend, season_error, centered_residual)` separately.
+            key: JAX PRNG key for dropout layers.
+
+        Returns:
+            If `return_res` is `True`, a 3-tuple `(trend, season_error, res - res_m)`.
+            Otherwise, a 2-tuple `(trend, season_error + res - res_m)`, each of shape
+            `(seq_len, n_feat)`.
+        """
         keys = jax.random.split(key, 6)
         emb = self.emb(x, key=keys[0])
 
@@ -710,6 +1107,26 @@ class Transformer(eqx.Module):
 
 
 class DiffusionTS(eqx.Module):
+    """Denoising Diffusion Probabilistic Model (DDPM) for time series (Yuan & Qiao, 2024).
+
+    Uses a cosine variance schedule (`cosine_beta`), $x_0$-prediction parameterization with
+    interpretable trend-seasonality decomposition, and reverse DDPM sampling clipped to `[-1, 1]`.
+
+    Attributes:
+        model: `Transformer` denoising backbone predicting clean trend and seasonal components.
+        seq_len: Feature dimensionality (`feat_size`) of the time series.
+        in_channels: Temporal sequence length (`seq_len`) of the time series.
+        alphas_cumprod: Cumulative product $\\bar{\\alpha}_t$ of signal retention factors.
+        alphas_cumprod_minus_1_sqrt: Precomputed $\\sqrt{1 - \\bar{\\alpha}_t}$.
+        timesteps: Total number of diffusion steps $T$.
+        posterior_var: Forward process posterior variance $\\tilde{\\beta}_t$.
+        loss_weight: SNR-based per-timestep loss weighting vector.
+        posterior_mean_coef1: Posterior mean coefficient for predicted $\\hat{x}_0$.
+        posterior_mean_coef2: Posterior mean coefficient for current noisy state $x_t$.
+        inference: Flag controlling whether `__call__` performs single-step denoising (`False`)
+            or full reverse-diffusion sampling (`True`).
+    """
+
     model: Transformer
     seq_len: int = eqx.field(static=True)
     in_channels: int = eqx.field(static=True)
@@ -740,7 +1157,24 @@ class DiffusionTS(eqx.Module):
         *,
         key: PRNGKeyArray,
         **kwargs,
-    ):
+    ) -> None:
+        """Initializes the DiffusionTS model and precomputes cosine diffusion schedule buffers.
+
+        Args:
+            seq_len: Temporal length of input/generated time series.
+            feat_size: Number of features/channels per time step.
+            n_layer_enc: Number of Transformer encoder layers.
+            n_layer_dec: Number of Transformer decoder layers.
+            timesteps: Total number of diffusion steps $T$.
+            d_model: Transformer hidden embedding dimension.
+            n_heads: Number of attention heads.
+            attn_p: Attention dropout probability.
+            resid_p: Residual dropout probability.
+            mlp_times: MLP hidden expansion factor.
+            conv_params: Optional `[kernel_size, padding]` for seasonal output convolution.
+            key: JAX PRNG key for initializing the Transformer backbone.
+            **kwargs: Additional keyword arguments forwarded to `Transformer`.
+        """
         self.seq_len = feat_size
         self.in_channels = seq_len
         self.model = Transformer(
@@ -781,12 +1215,32 @@ class DiffusionTS(eqx.Module):
         )
         self.inference = False
 
-    def extract(self, a: Array, t: Array, shape):
+    def extract(self, a: Array, t: Array, shape) -> Array:
+        """Gathers schedule coefficients at indices `t` and reshapes for broadcasting.
+
+        Args:
+            a: 1D schedule array of length `timesteps`.
+            t: Integer timestep array of shape `(batch_size,)`.
+            shape: Target tensor shape used to determine trailing singleton dimensions.
+
+        Returns:
+            Broadcastable coefficient array of shape `(batch_size, 1, ...)`.
+        """
         n = t.shape[0]
         out = jnp.take_along_axis(jax.lax.stop_gradient(a), t, axis=-1)
         return jnp.reshape(out, (n, *((1,) * (len(shape) - 1))))
 
     def q_sample(self, key: PRNGKeyArray, x: Array) -> tuple[Array, Array]:
+        """Samples random timesteps $t \\sim \\mathcal{U}\\{0, \\dots, T-1\\}$ and applies forward diffusion $q(x_t | x_0)$.
+
+        Args:
+            key: JAX PRNG key for timestep and Gaussian noise sampling.
+            x: Batch of clean time series of shape `(batch_size, seq_len, feat_size)`.
+
+        Returns:
+            A 2-tuple `(x_t, t)` containing the noisy batch `x_t` of shape
+            `(batch_size, seq_len, feat_size)` and sampled integer timesteps `t` of shape `(batch_size,)`.
+        """
         n = x.shape[0]
         k1, k2 = jax.random.split(key)
         t = jax.random.randint(k1, (n,), 0, self.timesteps)
@@ -796,19 +1250,36 @@ class DiffusionTS(eqx.Module):
             + self.extract(self.alphas_cumprod_minus_1_sqrt, t, x.shape) * noise
         ), t  # .astype(jnp.float32)
 
-    def noise(self, key: PRNGKeyArray, n: int):
+    def noise(self, key: PRNGKeyArray, n: int) -> Array:
+        """Samples a batch of standard Gaussian prior noise $x_T \\sim \\mathcal{N}(0, I)$.
+
+        Args:
+            key: JAX PRNG key for random sampling.
+            n: Batch size (number of sequences to sample).
+
+        Returns:
+            Gaussian noise array of shape `(n, seq_len, feat_size)`.
+        """
         return jax.random.normal(key, (n, self.in_channels, self.seq_len))
 
     @eqx.filter_jit
-    def generate(self, x: Array, key: PRNGKeyArray, t: Array):
+    def generate(self, x: Array, key: PRNGKeyArray, t: Array) -> Array:
+        """Runs the reverse DDPM Markov chain from $t = T - 1$ down to $0$ via `jax.lax.scan`.
 
+        Args:
+            x: Initial Gaussian noise sequence of shape `(seq_len, feat_size)`.
+            key: JAX PRNG key folded across reverse diffusion steps.
+            t: Descending array of diffusion timesteps of shape `(timesteps, 1)`.
+
+        Returns:
+            Synthesized clean time series of shape `(seq_len, feat_size)`.
+        """
         def f(carry, t):
             x, key, iter = carry
             key = jax.random.fold_in(key, iter)
 
-            trend, season = self.model(x, t, key=key)
+            trend, season = self.model(x, t, key=key)  # ty: ignore[invalid-assignment]
 
-            # pred_noise = (self.extract(self.sqrt_r_alphas_cumprod, t, x.shape) * x - x_start) / self.extract(self.sqrt_r1_alphas_cumprod, t, x.shape)
             x_start = jnp.clip(trend + season, -1.0, 1.0)
 
             posterior_mean = (
@@ -843,6 +1314,20 @@ class DiffusionTS(eqx.Module):
         *,
         key: PRNGKeyArray,
     ) -> tuple[Array, Array] | tuple[Array, Array, Array] | Array:
+        """Performs single-step denoising (training) or full reverse diffusion generation (inference).
+
+        Args:
+            x: Noisy input sequence (training) or initial Gaussian noise (inference) of shape
+                `(seq_len, feat_size)`.
+            t: Diffusion timestep array (required when `inference=False`).
+            return_res: Whether to return decomposed residual components separately during training.
+            key: JAX PRNG key for stochastic layers or reverse sampling noise.
+
+        Returns:
+            During training (`not self.inference and t is not None`), returns predicted
+            `(trend, season)` or `(trend, season_error, residual)` from `Transformer`.
+            During inference, returns a generated time series of shape `(seq_len, feat_size)`.
+        """
         if not self.inference and t is not None:
             return self.model(x, t, return_res, key=key)
         else:
@@ -852,6 +1337,15 @@ class DiffusionTS(eqx.Module):
 
 
 def cosine_beta(timesteps: int, s: float = 0.008) -> Array:
+    """Computes the cosine variance schedule $\\beta_t$ proposed by Nichol & Dhariwal (2021).
+
+    Args:
+        timesteps: Total number of diffusion steps $T$.
+        s: Small offset preventing $\\beta_t$ from becoming too small near $t = 0$.
+
+    Returns:
+        1D array of noise variances $\\beta_t \\in [0, 0.999]$ of shape `(timesteps,)`.
+    """
     steps = timesteps + 1
     x = jnp.linspace(0, timesteps, steps, dtype=jnp.float32)
     alphas_cumprod = jnp.cos(((x / timesteps) + s) / (1 + s) * jnp.pi * 0.5) ** 2

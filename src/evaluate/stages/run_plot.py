@@ -7,21 +7,26 @@ from pathlib import Path
 
 import jax.numpy as jnp
 
-from src.evaluate.utils.plot_metrics import (
+from src.evaluate.utils import (
     alpha_p as plot_alpha_precision,
+)
+from src.evaluate.utils import (
     distribution,
     tsne_plot,
 )
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
+    models = {
+        "timegan": "TimeGAN",
+        "timevae": "TimeVAE",
+        "ttsgan": "TTSGAN",
+        "diffusionts": "DiffusionTS",
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model")
-    parser.add_argument(
-        "plot", choices=("alpha_precision", "tsne", "distribution")
-    )
+    parser.add_argument("plot", choices=("alpha_precision", "tsne", "distribution"))
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", args.model):
         parser.error("Invalid evaluation case name")
@@ -30,8 +35,7 @@ def main():
     root = Path(__file__).resolve().parents[3]
     image_dir = root / "data/results" / args.dataset / args.model
     outputs = [
-        image_dir / f"{args.plot}_seed_0.{extension}"
-        for extension in ("pdf", "png")
+        image_dir / f"{args.plot}_seed_0.{extension}" for extension in ("pdf", "png")
     ]
     if any(path.exists() for path in outputs):
         raise FileExistsError(f"Inspect existing plot files: {outputs}")
@@ -39,7 +43,10 @@ def main():
 
     if args.plot == "alpha_precision":
         result_path = (
-            root / "data/results" / args.dataset / "evaluation"
+            root
+            / "data/results"
+            / args.dataset
+            / "evaluation"
             / f"{args.model}_ts2vec_evaluation.json"
         )
         results = json.loads(result_path.read_text())
@@ -47,7 +54,10 @@ def main():
     else:
         real_path = root / "data/ori" / args.dataset / f"{args.dataset}_train.npy"
         files = [
-            root / "results" / args.dataset / args.model
+            root
+            / "results"
+            / args.dataset
+            / args.model
             / f"{models[args.model]}_{seed}.npy"
             for seed in (1001, 1002, 1003)
         ]

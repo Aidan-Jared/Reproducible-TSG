@@ -1,3 +1,16 @@
+"""Hierarchical contrastive losses, training loop, and inference encoders for TS2Vec in JAX.
+
+Based on the paper:
+    Zhihan Yue, Yujing Wang, Juanyong Duan, Tianmeng Yang, Congrui Huang, Yunfei Tong,
+    and Bixiong Xu,
+    "TS2Vec: Towards Universal Representation of Time Series,"
+    in *Proceedings of the AAAI Conference on Artificial Intelligence (AAAI)*, 2022.
+    arXiv: https://arxiv.org/abs/2106.10466
+
+Adapted from the official PyTorch implementation:
+    https://github.com/zhihanyue/ts2vec
+"""
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -10,6 +23,7 @@ from src.utils import dataloader
 
 from .ts2vec import TS2Encoder
 
+# this improves speed by chaching compiled loops
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
@@ -20,10 +34,31 @@ def model_forward(
     key: PRNGKeyArray,
     mask: None | str = None,
 ) -> Array:
+    """Invokes `TS2Encoder` forward pass on a single time series.
+
+    Args:
+        model: `TS2Encoder` Equinox module.
+        X: Single input sequence of shape `(seq_len, input_dims)`.
+        key: JAX PRNG key for masking and dropout.
+        mask: Optional masking mode override (`"binomial"` or `"all_true"`).
+
+    Returns:
+        Encoded sequence of shape `(seq_len, output_dims)`.
+    """
     return model(X, mask, key=key)
 
 
-def _swa(swa_model, current_model, averaged):
+def _swa(swa_model: PyTree, current_model: PyTree, averaged: int) -> tuple[PyTree, int]:
+    """Updates Stochastic Weight Averaging (SWA) model parameters online.
+
+    Args:
+        swa_model: Running weight-averaged `TS2Encoder` module.
+        current_model: Newly updated `TS2Encoder` module at the current step.
+        averaged: Number of checkpoints averaged prior to this update.
+
+    Returns:
+        A 2-tuple `(updated_swa_model, updated_count)`.
+    """
     averaged += 1
     swa_param, swa_static = eqx.partition(swa_model, eqx.is_inexact_array)
     cur_param, _ = eqx.partition(current_model, eqx.is_inexact_array)
@@ -44,6 +79,19 @@ def build_TS2Vec(
     *,
     key: PRNGKeyArray,
 ) -> tuple[TS2Encoder, GradientTransformationExtraArgs, PyTree]:
+    """Constructs a `TS2Encoder` along with its AdamW optimizer and initial optimizer state.
+
+    Args:
+        input_dims: Number of input time-series variables/channels.
+        output_dims: Output representation dimensionality.
+        hidden_dims: Hidden channel dimension of the dilated convolutional blocks.
+        depth: Number of hidden residual convolution blocks.
+        lr: AdamW learning rate.
+        key: JAX PRNG key for model initialization.
+
+    Returns:
+        A 3-tuple `(model, optim, opt_state)`.
+    """
     model = TS2Encoder(input_dims, output_dims, hidden_dims, depth, key=key)
 
     optim = adamw(lr, weight_decay=0.01)
@@ -52,6 +100,17 @@ def build_TS2Vec(
 
 
 def _pad_nan(x: Array, left: int, right: int, axis: int = 1) -> Array:
+    """Pads an array with `NaN` values on the left and right along a chosen axis.
+
+    Args:
+        x: Input array.
+        left: Number of `NaN` elements prepended along `axis`.
+        right: Number of `NaN` elements appended along `axis`.
+        axis: Axis along which padding is applied.
+
+    Returns:
+        `NaN`-padded array.
+    """
     pad = [(0, 0)] * x.ndim
     pad[axis] = (left, right)
     return jnp.pad(x, pad, constant_values=jnp.nan)
@@ -60,6 +119,17 @@ def _pad_nan(x: Array, left: int, right: int, axis: int = 1) -> Array:
 def pad_nan_to_target(
     array: Array, target_len: int, axis: int = 0, both_side: bool = False
 ) -> Array:
+    """Pads `array` with `NaN` values up to `target_len` along `axis`.
+
+    Args:
+        array: Input array.
+        target_len: Desired minimum length along `axis`.
+        axis: Axis along which padding is added.
+        both_side: If `True`, centers `array` with symmetric `NaN` padding; otherwise right-pads.
+
+    Returns:
+        Array of length at least `target_len` along `axis`.
+    """
     pad_size = target_len - array.shape[axis]
     if pad_size <= 0:
         return array
@@ -72,6 +142,16 @@ def pad_nan_to_target(
 
 
 def split_with_nan(array: Array, sections: int, axis: int = 0) -> list[Array]:
+    """Splits a floating-point array into `sections` chunks and `NaN`-pads each to equal length.
+
+    Args:
+        array: Floating-point input array.
+        sections: Number of sections to split into.
+        axis: Axis along which to split.
+
+    Returns:
+        List of `sections` equal-length arrays padded with trailing `NaN` values.
+    """
     assert jnp.issubdtype(array.dtype, jnp.floating)
     array: list[Array] = jnp.array_split(array, sections, axis)
     target_len = array[0].shape[axis]
@@ -81,6 +161,14 @@ def split_with_nan(array: Array, sections: int, axis: int = 0) -> list[Array]:
 
 
 def centerize_vary_len_series(x: Array) -> Array:
+    """Circularly shifts variable-length `NaN`-padded sequences so valid observations are centered.
+
+    Args:
+        x: Batch of `NaN`-padded time series of shape `(batch_size, seq_len, feat_dim)`.
+
+    Returns:
+        Centered batch of shape `(batch_size, seq_len, feat_dim)`.
+    """
     prefix_zeros = jnp.argmax(~jnp.isnan(x).all(-1), axis=1)
     suffix_zeros = jnp.argmax(~jnp.isnan(x[:, ::-1]).all(-1), axis=1)
     offset = (prefix_zeros + suffix_zeros) // 2 - prefix_zeros
@@ -90,7 +178,18 @@ def centerize_vary_len_series(x: Array) -> Array:
     return x[rows, column_idx]
 
 
-def _max_pool(x, kernel, stride=1, pad=0):  # x: (B, T, C), pools over T
+def _max_pool(x: Array, kernel: int, stride: int = 1, pad: int = 0) -> Array:
+    """Applies 1D max pooling along the temporal axis (`axis=1`) of a `(B, T, C)` tensor.
+
+    Args:
+        x: Input tensor of shape `(batch_size, seq_len, channels)`.
+        kernel: Temporal pooling window size.
+        stride: Temporal pooling stride.
+        pad: Symmetric zero/`-inf` padding applied to both ends of the temporal axis.
+
+    Returns:
+        Max-pooled tensor of shape `(batch_size, pooled_len, channels)`.
+    """
     return jax.lax.reduce_window(
         x,
         -jnp.inf,
@@ -101,7 +200,16 @@ def _max_pool(x, kernel, stride=1, pad=0):  # x: (B, T, C), pools over T
     )
 
 
-def instance_contrastive_loss(z1, z2):
+def instance_contrastive_loss(z1: Array, z2: Array) -> Array:
+    """Computes instance-wise InfoNCE contrastive loss across batch instances at each timestep.
+
+    Args:
+        z1: First augmented view representations of shape `(batch_size, seq_len, output_dims)`.
+        z2: Second augmented view representations of shape `(batch_size, seq_len, output_dims)`.
+
+    Returns:
+        Scalar instance contrastive loss (returns `0.0` when `batch_size == 1`).
+    """
     B = z1.shape[0]
     if B == 1:  # static: plain if, no lax.cond
         return jnp.zeros((), z1.dtype)
@@ -113,7 +221,16 @@ def instance_contrastive_loss(z1, z2):
     return (logits[:, i, B + i - 1].mean() + logits[:, B + i, i].mean()) / 2
 
 
-def temporal_contrastive_loss(z1, z2):
+def temporal_contrastive_loss(z1: Array, z2: Array) -> Array:
+    """Computes temporal InfoNCE contrastive loss across timesteps within each instance.
+
+    Args:
+        z1: First augmented view representations of shape `(batch_size, seq_len, output_dims)`.
+        z2: Second augmented view representations of shape `(batch_size, seq_len, output_dims)`.
+
+    Returns:
+        Scalar temporal contrastive loss (returns `0.0` when `seq_len == 1`).
+    """
     T = z1.shape[1]
     if T == 1:
         return jnp.zeros((), z1.dtype)
@@ -125,7 +242,23 @@ def temporal_contrastive_loss(z1, z2):
     return (logits[:, t, T + t - 1].mean() + logits[:, T + t, t].mean()) / 2
 
 
-def hierarchial_contrastive_loss(z1, z2, alpha=0.5, temporal_unit=0):
+def hierarchial_contrastive_loss(
+    z1: Array, z2: Array, alpha: float = 0.5, temporal_unit: int = 0
+) -> Array:
+    """Computes the multi-scale hierarchical contrastive loss from TS2Vec (Yue et al., 2022).
+
+    Iteratively applies stride-2 temporal max pooling from finest granularity down to length 1,
+    summing weighted instance-wise and temporal contrastive losses at each scale.
+
+    Args:
+        z1: Overlapping crop representations from view 1 of shape `(batch_size, crop_len, output_dims)`.
+        z2: Overlapping crop representations from view 2 of shape `(batch_size, crop_len, output_dims)`.
+        alpha: Balance weight between instance (`alpha`) and temporal (`1 - alpha`) losses.
+        temporal_unit: Minimum pooling hierarchy depth at which temporal contrastive loss activates.
+
+    Returns:
+        Scalar hierarchical contrastive loss averaged across temporal scales.
+    """
     loss, d = jnp.zeros((), jnp.float32), 0
     while z1.shape[1] > 1:
         if alpha != 0:
@@ -141,13 +274,37 @@ def hierarchial_contrastive_loss(z1, z2, alpha=0.5, temporal_unit=0):
     return loss / d
 
 
-def _take_per_row(A: Array, idx: Array, num_elem: int) -> Array:  # num_elem: python int
+def _take_per_row(A: Array, idx: Array, num_elem: int) -> Array:
+    """Extracts a contiguous slice of static length `num_elem` starting at `idx[i]` per batch row.
+
+    Args:
+        A: Input tensor of shape `(batch_size, seq_len, feat_dim)`.
+        idx: 1D array of per-row start indices of shape `(batch_size,)`.
+        num_elem: Static Python integer slice length.
+
+    Returns:
+        Sliced batch tensor of shape `(batch_size, num_elem, feat_dim)`.
+    """
     take = lambda row, i: jax.lax.dynamic_slice_in_dim(row, i, num_elem, axis=0)
     return jax.vmap(take)(A, idx)
 
 
-def _draw_crops(key, n, ts_l, lo, q):
-    """n triples (crop_l, a, b) from one key, as python ints. a + crop_l + b <= ts_l."""
+def _draw_crops(key: PRNGKeyArray, n: int, ts_l: float, lo: float, q: float) -> list:
+    """Pre-samples `n` quantized random overlapping crop geometries `(crop_l, a, b)` on host.
+
+    Ensures `a + crop_l + b <= ts_l` and quantizes lengths to multiples of `q` to minimize
+    XLA recompilation overhead across training iterations.
+
+    Args:
+        key: JAX PRNG key for sampling crop dimensions.
+        n: Total number of training steps to pre-sample crops for.
+        ts_l: Effective sequence length after truncation to `max_train_length`.
+        lo: Minimum overlap crop length (`2 ** (temporal_unit + 1)`).
+        q: Quantization step size (`max(1, ts_l // 4)`).
+
+    Returns:
+        List of `n` integer 3-tuples `(crop_l, a, b)`.
+    """
     k1, k2, k3 = jax.random.split(key, 3)
     l = jax.random.randint(k1, (n,), lo, ts_l + 1)
     a = jax.random.randint(k2, (n,), 0, ts_l - l + 1)
@@ -159,19 +316,38 @@ def _draw_crops(key, n, ts_l, lo, q):
 
 
 def train_TS2Vec(
-    model,
-    optim,
-    opt_state,
-    train_data,
-    n_epochs=None,
-    n_iters=None,
-    batch_size=16,
-    temporal_unit=0,
-    max_train_length=None,
+    model: TS2Encoder,
+    optim: GradientTransformationExtraArgs,
+    opt_state: PyTree,
+    train_data: Array,
+    n_epochs: int | None = None,
+    n_iters: int | None = None,
+    batch_size: int = 16,
+    temporal_unit: int = 0,
+    max_train_length: int | None = None,
     *,
-    seed,
-    key,
-):
+    seed: int,
+    key: PRNGKeyArray,
+) -> TS2Encoder:
+    """Trains a `TS2Encoder` via hierarchical contrastive learning with Stochastic Weight Averaging.
+
+    Args:
+        model: Initial `TS2Encoder` module.
+        optim: Optax optimizer transformation.
+        opt_state: Initial Optax optimizer state.
+        train_data: Training dataset array of shape `(num_samples, seq_len, input_dims)`.
+        n_epochs: Optional maximum number of training epochs.
+        n_iters: Optional maximum number of optimization steps (defaults to `200` if
+            `train_data.size <= 100_000` else `600` when both `n_epochs` and `n_iters` are `None`).
+        batch_size: Training mini-batch size.
+        temporal_unit: Minimum pooling depth for temporal contrastive loss.
+        max_train_length: Optional maximum sub-sequence window length during training.
+        seed: Integer seed for deterministic dataloader shuffling.
+        key: JAX PRNG key for random cropping, masking, and dropout.
+
+    Returns:
+        Stochastic Weight Averaged (`swa_model`) `TS2Encoder` instance.
+    """
     assert train_data.ndim == 3
     if n_iters is None and n_epochs is None:
         n_iters = 200 if train_data.size <= 100_000 else 600
@@ -208,12 +384,20 @@ def train_TS2Vec(
     lo = 2 ** (temporal_unit + 1)
 
     q = max(1, ts_l // 4)
-    key, k_crops, k_steps = jax.random.split(key, 3)
+    k_crops, k_steps = jax.random.split(key, 2)
     crops = _draw_crops(k_crops, total, ts_l, lo, q)
     step_keys = jax.random.split(k_steps, total)
 
     @eqx.filter_jit
-    def step(model, opt_state, x, key, crop_l, a, b):  # ints -> static
+    def step(
+        model: TS2Encoder,
+        opt_state: PyTree,
+        x: Array,
+        key: PRNGKeyArray,
+        crop_l: int,
+        a: int,
+        b: int,
+    ) -> tuple[TS2Encoder, PyTree, Array]:  # ints -> static
         k_win, k_s, k1, k2 = jax.random.split(key, 4)
         if x.shape[1] > ts_l:
             off = jax.random.randint(k_win, (), 0, x.shape[1] - ts_l + 1)
@@ -251,14 +435,30 @@ def train_TS2Vec(
 
 
 def eval_with_pooling(
-    model,
+    model: TS2Encoder,
     x: Array,
-    mask=None,
-    slicing=None,
-    encoding_window="full_series",
+    mask: str | None = None,
+    slicing: Array | slice | None = None,
+    encoding_window: str | int | None = "full_series",
     *,
     key: PRNGKeyArray,
-):
+) -> Array:
+    """Encodes a batch of sequences and applies temporal pooling (`full_series`, fixed window, or `multiscale`).
+
+    Args:
+        model: Trained `TS2Encoder` module.
+        x: Input sequence batch of shape `(batch_size, seq_len, input_dims)`.
+        mask: Optional masking override (`"all_true"` or `"binomial"`).
+        slicing: Optional temporal slice applied after pooling.
+        encoding_window: Temporal aggregation mode: `"full_series"` max-pools across all
+            timesteps to `(batch_size, output_dims)`, an `int` applies sliding window max-pooling,
+            `"multiscale"` concatenates dyadic multi-scale max-pooled representations, and `None`
+            returns raw per-timestep features.
+        key: JAX PRNG key forwarded to `TS2Encoder`.
+
+    Returns:
+        Pooled representation tensor.
+    """
     out = jax.vmap(model_forward, in_axes=(None, 0, None, 0))(model, x, key, mask)
     sl = slicing if slicing is not None else slice(None)
 
@@ -284,10 +484,10 @@ def eval_with_pooling(
 
 
 def encode_TS2Vec(
-    model,
+    model: TS2Encoder,
     data: Array,
     mask: str | None = None,
-    encoding_window="full_series",
+    encoding_window: str | int | None = "full_series",
     causal: bool = False,
     sliding_length: int | None = None,
     sliding_padding: int = 0,
@@ -295,6 +495,23 @@ def encode_TS2Vec(
     *,
     key: PRNGKeyArray,
 ) -> Array:
+    """Encodes a dataset into TS2Vec representations using batched and optional sliding-window inference.
+
+    Args:
+        model: Trained `TS2Encoder` module.
+        data: Input dataset array of shape `(num_samples, seq_len, input_dims)`.
+        mask: Optional masking mode override (defaults to `"all_true"` in inference mode).
+        encoding_window: Pooling strategy passed to `eval_with_pooling`.
+        causal: If `True` during sliding-window inference, omits future right-context padding.
+        sliding_length: Optional chunk step length for long-sequence sliding-window encoding.
+        sliding_padding: Context padding length prepended/appended around each sliding chunk.
+        batch_size: Inference mini-batch size.
+        key: JAX PRNG key for inference calls.
+
+    Returns:
+        Encoded representation array of shape `(num_samples, output_dims)` (when
+        `encoding_window == "full_series"`) or `(num_samples, seq_len, repr_dims)`.
+    """
     # assert data.ndim == 3
     n_samples, ts_l, _ = data.shape
 

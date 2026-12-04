@@ -1,3 +1,15 @@
+"""Time- and frequency-domain loss functions and JAX/Optax training loop for Diffusion-TS.
+
+Based on the paper:
+    Xinyu Yuan and Yan Qiao,
+    "Diffusion-TS: Interpretable Diffusion for General Time Series Generation,"
+    in *International Conference on Learning Representations (ICLR)*, 2024.
+    arXiv: https://arxiv.org/abs/2403.01742
+
+Fourier loss formulation, SNR loss weighting, and EMA training schedule adapted from:
+    https://github.com/Y-debug-sys/Diffusion-TS
+"""
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -23,15 +35,45 @@ from .diffusion import DiffusionTS
 
 @jax.tree_util.Partial(jax.vmap, in_axes=(None, 0, 0, 0))
 def model_forward(model: DiffusionTS, x: Array, t: Array, key: PRNGKeyArray) -> Array:
-    trend, season = model(x, t, key=key)
+    """Vectorizes `DiffusionTS` $x_0$-prediction across a mini-batch and sums trend and seasonal parts.
+
+    Args:
+        model: `DiffusionTS` Equinox module.
+        x: Batched noisy sequences of shape `(batch_size, seq_len, feat_size)`.
+        t: Batched integer diffusion timesteps of shape `(batch_size,)`.
+        key: Batch of JAX PRNG keys of shape `(batch_size, 2)`.
+
+    Returns:
+        Predicted clean sequences $\\hat{x}_0 = \\text{trend} + \\text{season}$ of shape
+        `(batch_size, seq_len, feat_size)`.
+    """
+    trend, season = model(x, t, key=key)  # ty: ignore[invalid-assignment]
     return trend + season
 
 
 def l1(logits: Array, target: Array) -> Array:
+    """Computes element-wise L1 absolute error $|\\hat{x}_0 - x_0|$.
+
+    Args:
+        logits: Predicted tensor.
+        target: Ground-truth tensor of matching shape.
+
+    Returns:
+        Element-wise absolute error array.
+    """
     return jnp.abs(logits - target)
 
 
 def fft_loss(logits: Array, target: Array) -> Array:
+    """Computes the frequency-domain L1 loss over real and imaginary FFT components (Yuan & Qiao, 2024).
+
+    Args:
+        logits: Predicted single time series of shape `(seq_len, feat_size)`.
+        target: Ground-truth single time series of shape `(seq_len, feat_size)`.
+
+    Returns:
+        Weighted element-wise spectral L1 loss array of shape `(seq_len, feat_size)`.
+    """
     fft1 = jnp.fft.fft(logits.T, norm="forward").T
     fft2 = jnp.fft.fft(target.T, norm="forward").T
 
@@ -42,7 +84,18 @@ def fft_loss(logits: Array, target: Array) -> Array:
     )
 
 
-def diffusion_loss(logits: Array, target: Array, t: Array, weight: Array):
+def diffusion_loss(logits: Array, target: Array, t: Array, weight: Array) -> Array:
+    """Computes timestep-weighted combined time-domain L1 and Fourier spectral loss.
+
+    Args:
+        logits: Predicted clean batch $\\hat{x}_0$ of shape `(batch_size, seq_len, feat_size)`.
+        target: Ground-truth batch $x_0$ of shape `(batch_size, seq_len, feat_size)`.
+        t: Sampled diffusion timesteps of shape `(batch_size,)`.
+        weight: Precomputed per-timestep loss weight array of shape `(timesteps,)`.
+
+    Returns:
+        Scalar SNR-weighted mean loss across the batch.
+    """
     loss = jax.vmap(l1)(logits, target) + jax.vmap(fft_loss)(logits, target)
     per_sample = jnp.mean(loss, axis=(1, 2))
     sample_weights = jax.lax.stop_gradient(jnp.take(weight, t))
@@ -52,6 +105,21 @@ def diffusion_loss(logits: Array, target: Array, t: Array, weight: Array):
 def step(
     model: DiffusionTS, x: Array, grad_acumulate: int, *, key: PRNGKeyArray
 ) -> Array:
+    """Computes the average diffusion loss over `grad_acumulate` micro-batches.
+
+    Args:
+        model: `DiffusionTS` model instance.
+        x: Stacked micro-batches of shape `(grad_acumulate, batch_size, seq_len, feat_size)`
+            (or `(batch_size, seq_len, feat_size)` when `grad_acumulate == 1`).
+        grad_acumulate: Number of gradient accumulation micro-batches.
+        key: JAX PRNG key for forward diffusion noise and denoising dropout.
+
+    Returns:
+        Scalar accumulated diffusion loss.
+
+    Raises:
+        ValueError: If `x` does not have shape `(grad_acumulate, batch_size, seq_len, feat_size)`.
+    """
     if x.ndim == 3 and grad_acumulate == 1:
         x = x[None, ...]
     if x.ndim != 4 or x.shape[0] != grad_acumulate:
@@ -81,7 +149,20 @@ def train_step(
     *,
     key: PRNGKeyArray,
 ) -> tuple[DiffusionTS, Array, PyTree]:
+    """Executes one JIT-compiled gradient update step for `DiffusionTS`.
 
+    Args:
+        model: Current `DiffusionTS` model.
+        x: Stacked training micro-batches of shape `(grad_acumulate, batch_size, seq_len, feat_size)`.
+        optim: Optax optimizer transformation (expects `value=loss` for plateau scheduling).
+        opt_state: Current Optax optimizer state.
+        grad_acumulate: Number of micro-batches per optimizer update.
+        key: JAX PRNG key for forward diffusion and model dropout.
+
+    Returns:
+        A 3-tuple `(model, loss, opt_state)` containing the updated model, scalar loss,
+        and updated optimizer state.
+    """
     loss, grads = eqx.filter_value_and_grad(step)(model, x, grad_acumulate, key=key)
 
     updates, opt_state = optim.update(
@@ -102,7 +183,39 @@ def train_diffusionTS(
     seed: int,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> DiffusionTS:
+    """Trains a Diffusion-TS model (Yuan & Qiao, 2024) with EMA weights, checkpointing, and sharding.
+
+    Initializes `DiffusionTS`, configures Adam with global gradient norm clipping, linear warmup,
+    and Reduce-on-Plateau decay, maintains Exponential Moving Average (EMA) model weights,
+    restores/saves Orbax checkpoints, and returns the EMA-averaged model in inference mode.
+
+    Args:
+        train_ds: Training `Dataset` containing sequences of shape `(N, seq_len, feat_size)`.
+        test_ds: Validation/test `Dataset` (accepted for trainer signature uniformity).
+        lr: Initial learning rate prior to warmup.
+        total_iterations: Total number of optimizer update iterations.
+        seed: Integer random seed for deterministic infinite dataloader shuffling.
+        key: JAX PRNG key for model initialization, forward diffusion, and dropout.
+        **kwargs: Training configuration dictionary requiring keys:
+            - `batch_size` (int): Micro-batch size per accumulation step.
+            - `warmup_lr` (float): Peak learning rate reached after warmup.
+            - `warmup` (int): Number of linear warmup steps.
+            - `min_lr` (float): Minimum learning rate floor for Reduce-on-Plateau.
+            - `factor` (float): Plateau decay multiplier.
+            - `patience` (int): Plateau patience in steps.
+            - `threshold` (float): Relative improvement threshold (`rtol`) for plateau detection.
+            - `ema_decay` (float): Exponential moving average decay rate.
+            - `dir` (str): Directory path for saving/restoring checkpoints.
+            - `every` (int): Checkpoint manager save interval.
+            - `keep` (int): Maximum number of checkpoints to retain.
+            - `grad_acumulate` (int): Number of micro-batches accumulated per update.
+            - `update_interval` (int): Step interval for updating EMA weights and saving checkpoints.
+            - Additional model hyperparameters forwarded to `DiffusionTS.__init__`.
+
+    Returns:
+        The trained `DiffusionTS` model populated with EMA weights and set to `inference=True`.
+    """
     key, subkey = jax.random.split(key)
     shard = Sharding()
 
@@ -175,17 +288,16 @@ def train_diffusionTS(
 
             train_loss.append(loss.item())
 
-            if (
-                (step + 1) % kwargs["update_interval"] == 0
-                or step + 1 == total_iterations
-            ):
+            if (step + 1) % kwargs[
+                "update_interval"
+            ] == 0 or step + 1 == total_iterations:
                 ema_params, ema_state = ema.update(
                     eqx.filter(model, eqx.is_inexact_array), ema_state
                 )
                 save(
                     mgr,
                     step + 1,
-                    (model, ema_params),
+                    (model, ema_params),  # ty: ignore[invalid-argument-type]
                     (opt_state, ema_state),
                     key,
                     train_it,
@@ -201,8 +313,8 @@ def train_diffusionTS(
         save(
             mgr,
             total_iterations + 1,
-            (model, ema_params),
-            (opt_state,ema_state),
+            (model, ema_params),  # ty: ignore[invalid-argument-type]
+            (opt_state, ema_state),
             key,
             train_it,
             force=True,

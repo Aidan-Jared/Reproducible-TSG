@@ -1,11 +1,17 @@
-"""
-model_based_metrics.py: Provides model-based metrics for evaluating synthetic
-time-series data, including discriminative and predictive scores, Fréchet distance between TS2Vec embedding 
-distributions, and alpha-precision and beta-coverage.
+"""Model-based evaluation metrics for synthetic time-series fidelity, utility, and diversity.
+
+Implements:
+    - Post-hoc RNN Discriminative and Predictive scores (`rnn_models`), following
+      Yoon et al., "Time-series Generative Adversarial Networks," NeurIPS 2019.
+    - Self-supervised TS2Vec embedding extraction (`ts2vec_metrics`), following
+      Yue et al., "TS2Vec: Towards Universal Representation of Time Series," AAAI 2022.
+    - Fréchet Inception/TS2Vec Distance (`fid`), following Heusel et al., NeurIPS 2017.
+    - Alpha-Precision, Beta-Coverage, and Authenticity (`alpha_p`), following
+      Alaa et al., "How Faithful is your Synthetic Data? Sample-level Metrics for
+      Evaluating and Auditing Generative Models," ICML 2022.
 """
 
 from collections.abc import Callable
-from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -17,22 +23,22 @@ from .ts2vec import build_TS2Vec, encode_TS2Vec, train_TS2Vec
 
 # @partial(jax.jit, static_argnames="k")
 def _knn(q: Array, x: Array, k: int) -> tuple[Array, Array]:
-    """Find the k nearest neighbours of each query in a dataset.
+    """Computes chunked exact k-nearest Euclidean neighbors of queries `q` in reference `x`.
 
     Args:
-        q: Query embeddings.
-        x: Dataset embeddings.
-        k: Number of nearest neighbours to return.
+        q: Query embedding matrix of shape `(num_queries, emb_dim)`.
+        x: Reference embedding matrix of shape `(num_ref, emb_dim)`.
+        k: Number of nearest neighbors to retrieve per query.
 
     Returns:
-        Tuple containing the nearest-neighbour distances and indices.
+        A 2-tuple `(distances, indices)` each of shape `(num_queries, k)`.
     """
     x2 = jnp.sum(x**2, axis=1)[None, :]
     distances = []
     indices = []
     for start in range(0, q.shape[0], 128):
-        batch = q[start: start + 128]
-        q2 = jnp.sum(batch ** 2, axis=1, keepdims=True)
+        batch = q[start : start + 128]
+        q2 = jnp.sum(batch**2, axis=1, keepdims=True)
         d = jnp.maximum(q2 + x2 - 2.0 * (batch @ x.T), 0.0)
         ned_d, idx = jax.lax.top_k(-d, k)
         distances.append(jnp.sqrt(-ned_d))
@@ -40,31 +46,40 @@ def _knn(q: Array, x: Array, k: int) -> tuple[Array, Array]:
     return jnp.concatenate(distances), jnp.concatenate(indices)
 
 
-def alpha_p(X: Array, X_syn: Array) -> tuple[Array,
+def alpha_p(
+    X: Array, X_syn: Array
+) -> tuple[
     Array,
     Array,
     Array,
     Array,
-    Array,]:
-    """Calculate alpha-precision, beta-coverage, and authenticity.
+    Array,
+    Array,
+]:
+    """Calculates Alpha-Precision, Beta-Coverage, and Authenticity (Alaa et al., 2022).
 
-    Evaluates the quality and coverage of synthetic embeddings relative to
-    the distribution of real embeddings.
+    Evaluates sample-level fidelity (alpha-precision), diversity/support coverage
+    (beta-coverage), and non-memorization (authenticity) in embedding space across
+    30 linearly spaced probability thresholds $\\alpha \\in [0, 1]$.
 
     Args:
-        X: Real data embeddings.
-        X_syn: Synthetic data embeddings.
+        X: Real sample embeddings of shape `(num_real, emb_dim)`.
+        X_syn: Synthetic sample embeddings of shape `(num_syn, emb_dim)`.
 
     Returns:
-        Tuple containing:
-            - Alpha values.
-            - Alpha-precision values across alpha levels.
-            - Beta-coverage values across alpha levels.
-            - Delta alpha-precision.
-            - Delta beta-coverage.
-            - Authenticity.
+        A 6-tuple `(alphas, alpha_p_c, beta_c_c, Delta_precision_alpha, Delta_precision_beta, authenticity)`
+        containing:
+            - `alphas`: 1D grid of 30 thresholds in `[0, 1]`.
+            - `alpha_p_c`: Alpha-precision curve of shape `(30,)`.
+            - `beta_c_c`: Beta-coverage curve of shape `(30,)`.
+            - `Delta_precision_alpha`: Integrated alpha-precision summary score in `(-inf, 1]`.
+            - `Delta_precision_beta`: Integrated beta-coverage summary score in `(-inf, 1]`.
+            - `authenticity`: Scalar fraction of synthetic samples farther from their nearest
+              real neighbor than that neighbor's nearest real-to-real neighbor.
     """
-    emb_center = jnp.mean(X, axis=0) # Define alpha levels and corresponding radii around the real-data centre
+    emb_center = jnp.mean(
+        X, axis=0
+    )  # Define alpha levels and corresponding radii around the real-data centre
     alphas = jnp.linspace(0, 1, 30)
     Radii = jnp.quantile(jnp.sqrt(jnp.sum((X - emb_center) ** 2, axis=1)), alphas)
 
@@ -82,21 +97,19 @@ def alpha_p(X: Array, X_syn: Array) -> tuple[Array,
     synth_to_synth_center = jnp.linalg.norm(X_syn - synth_center, axis=1)
     synth_radii = jnp.quantile(synth_to_synth_center, alphas)
 
-    synth_sq = jnp.sum(X_syn ** 2, axis=1)[None, :]
+    synth_sq = jnp.sum(X_syn**2, axis=1)[None, :]
     min_radius = []
     for start in range(0, X.shape[0], 128):
-        real_batch = X[start: start + 128]
+        real_batch = X[start : start + 128]
         distance_sq = jnp.maximum(
-            jnp.sum(real_batch ** 2, axis=1, keepdims=True)
+            jnp.sum(real_batch**2, axis=1, keepdims=True)
             + synth_sq
             - 2.0 * (real_batch @ X_syn.T),
             0.0,
         )
-        nearby = distance_sq <= real_to_real[start: start + 128, None] ** 2
+        nearby = distance_sq <= real_to_real[start : start + 128, None] ** 2
         min_radius.append(
-            jnp.where(
-                nearby, synth_to_synth_center[None, :], jnp.inf
-            ).min(axis=1)
+            jnp.where(nearby, synth_to_synth_center[None, :], jnp.inf).min(axis=1)
         )
     min_radius = jnp.concatenate(min_radius)
 
@@ -128,27 +141,30 @@ def alpha_p(X: Array, X_syn: Array) -> tuple[Array,
 
 
 def _distribution(x: Array, axis=0) -> tuple[Array, Array]:
-    """Calculate the mean and covariance of a dataset.
+    """Calculates the empirical mean vector and covariance matrix of an embedding set.
 
     Args:
-        x: Input embeddings.
-        axis: Axis along which to calculate the mean.
+        x: Embedding matrix of shape `(num_samples, emb_dim)`.
+        axis: Sample axis along which to compute the mean (defaults to `0`).
 
     Returns:
-        Tuple containing the mean vector and covariance matrix.
+        A 2-tuple `(mean, cov)` of shapes `(emb_dim,)` and `(emb_dim, emb_dim)`.
     """
     return x.mean(axis), jnp.cov(x, rowvar=False)
 
 
 def fid(X: Array, X_syn: Array) -> Array:
-    """Calculate the Fréchet distance between real and synthetic embeddings.
+    """Calculates the Fréchet Distance between real and synthetic Gaussian embedding moments.
+
+    Computes $||\\mu_1 - \\mu_2||_2^2 + \\text{Tr}(\\Sigma_1 + \\Sigma_2 - 2(\\Sigma_1 \\Sigma_2)^{1/2})$
+    using CPU `scipy.linalg.sqrtm` for numerical stability.
 
     Args:
-        X: Real data embeddings.
-        X_syn: Synthetic data embeddings.
+        X: Real sample embeddings of shape `(num_real, emb_dim)`.
+        X_syn: Synthetic sample embeddings of shape `(num_syn, emb_dim)`.
 
     Returns:
-        Fréchet distance between the two embedding distributions.
+        Scalar Fréchet distance.
     """
     mu1, sigma1 = _distribution(X)
     mu2, sigma2 = _distribution(X_syn)
@@ -177,19 +193,23 @@ def _rnn_eval(
     batch_size: int = 128,
     *,
     key: PRNGKeyArray,
-):
-    """Evaluate synthetic data using a recurrent neural network.
+) -> tuple[Array, Array, Array]:
+    """Trains and evaluates post-hoc RNN models across `runs` seeds and generated datasets.
 
     Args:
-        score_fn: Discriminative or predictive training function.
-        cell_type: Recurrent cell type.
-        runs: Number of evaluation runs.
-        iterations: Training iterations per run.
-        batch_size: Training batch size.
-        key: JAX random key.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_gen_runs, num_samples, seq_len, feat_dim)`
+            (or 3D `(num_samples, seq_len, feat_dim)`, which is expanded automatically).
+        score_fn: Evaluator training callable (`train_discriminator` or `train_predictor`).
+        cell_type: Recurrent cell type (`"lstm"` or `"gru"`).
+        runs: Number of independent evaluator initialization seeds.
+        iterations: Number of optimization steps per evaluator run.
+        batch_size: Mini-batch size for evaluator training.
+        key: JAX PRNG key for generating evaluator seeds and parameter initializations.
 
     Returns:
-        Mean and standard deviation of the evaluation scores.
+        A 3-tuple `(mean_score, std_score, all_scores)` where `all_scores` has shape
+        `(runs, num_gen_runs)`.
     """
     if X_syn.ndim == 3:
         X_syn = jnp.expand_dims(X_syn, 0)
@@ -200,10 +220,10 @@ def _rnn_eval(
         subkey1, subkey2, key = jax.random.split(key, 3)
         model = RNNEval(
             in_channels=X.shape[2] - 1
-            if score_fn.__name__ == "train_predictor"
+            if score_fn.__name__ == "train_predictor"  # ty: ignore[missing-attribute]
             else X.shape[2],
             hidden_size=(X.shape[2] - 1) // 2
-            if score_fn.__name__ == "train_predictor"
+            if score_fn.__name__ == "train_predictor"  # ty: ignore[missing-attribute]
             else X.shape[2] // 2,
             out_size=1,
             cell_type=cell_type,
@@ -238,14 +258,22 @@ def rnn_models(
     *,
     key: PRNGKeyArray,
 ) -> dict:
-    """Evaluate synthetic data using discriminative and predictive RNN models.
+    """Computes TimeGAN post-hoc discriminative and predictive scores (Yoon et al., 2019).
 
     Args:
-        metrics: Metrics to calculate.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_gen_runs, num_samples, seq_len, feat_dim)`.
+        metrics: List of metric names; runs `"discriminative_score"` and/or `"predictive_score"`
+            when present. Defaults to both.
+        cell_type: Recurrent cell type passed to `RNNEval`.
+        runs: Number of independent evaluator seeds.
+        iterations: Optimization iterations per evaluator run.
+        batch_size: Mini-batch size for evaluator training.
+        key: JAX PRNG key for evaluator initialization and training.
 
     Returns:
-        Dictionary containing the requested evaluation scores and standard
-        deviations.
+        Dictionary containing scalar means, standard deviations, and per-run matrices for
+        the requested RNN metrics.
     """
     res = {}
     if metrics is None:
@@ -292,33 +320,38 @@ def ts2vec_metrics(
     *,
     key: PRNGKeyArray,
     run_seeds: Array | None = None,
-):
-    """Evaluate synthetic data using TS2Vec representations.
-
-    Trains TS2Vec on real data, encodes real and synthetic time series, and
-    calculates the requested embedding-based metrics.
+) -> dict:
+    """Trains TS2Vec encoders on real data and computes embedding-space `FID` and `alpha_p` metrics.
 
     Args:
-        runs: No. of independent TS2Vec training runs.
-        batch_size: Training batch size and encoding batch size.
-        lr: Learning rate.
-        output_dims: TS2Vec representation dimension.
-        depth: TS2Vec encoder depth.
-        n_epochs: Number of training epochs.
-        n_iters: Number of training iterations.
-        temporal_unit: Minimum temporal unit used by TS2Vec.
-        max_train_length: Maximum training sequence length.
-        key: JAX random key.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_gen_runs, num_samples, seq_len, feat_dim)`.
+        metrics: List of metric names; computes `"FID"` and/or `"alpha_p"` when present.
+            Defaults to both.
+        runs: Number of independent TS2Vec encoder training runs.
+        batch_size: Mini-batch size for TS2Vec training and encoding.
+        lr: AdamW learning rate for TS2Vec training.
+        output_dims: Representation dimensionality of TS2Vec embeddings.
+        depth: Number of dilated residual blocks in the TS2Vec encoder.
+        n_epochs: Optional number of TS2Vec training epochs.
+        n_iters: Optional number of TS2Vec training iterations.
+        temporal_unit: Minimum temporal scale for hierarchical contrasting in TS2Vec.
+        max_train_length: Maximum crop length during TS2Vec training.
+        key: JAX PRNG key for seed generation, model initialization, and encoding.
+        run_seeds: Optional explicit 1D array of integer seeds of length `runs`.
 
     Returns:
-        Dictionary containing the requested metrics and their standard
-        deviations.
+        Dictionary containing means, standard deviations, per-run breakdowns, and curve
+        arrays for `FID`, `alpha_p_c`, `beta_c_c`, `Delta_precision_alphas`,
+        `Delta_precision_betas`, and `authenticities`.
     """
     results = {}
     if metrics is None:
         metrics = ["alpha_p", "FID"]
     if run_seeds is None:
-        run_seeds = jax.random.randint(key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32)
+        run_seeds = jax.random.randint(
+            key, (runs,), minval=0, maxval=jnp.inf, dtype=jnp.uint32
+        )
     if "FID" in metrics:
         fids = []
     if "alpha_p" in metrics:
@@ -392,11 +425,21 @@ def ts2vec_metrics(
         Delta_precision_betas = jnp.array(Delta_precision_betas)
         authenticities = jnp.array(authenticities)
 
-        results["alpha_p_c_per_evaluator_and_generated_run"] = (alpha_p_cs.reshape(runs, X_syn.shape[0], -1).tolist())
-        results["beta_c_c_per_evaluator_and_generated_run"] = (beta_c_cs.reshape(runs, X_syn.shape[0], -1).tolist())
-        results["Delta_precision_alphas_per_evaluator_and_generated_run"] = (Delta_precision_alphas.reshape(runs, X_syn.shape[0]).tolist())
-        results["Delta_precision_betas_per_evaluator_and_generated_run"] = (Delta_precision_betas.reshape(runs, X_syn.shape[0]).tolist())
-        results["authenticities_per_evaluator_and_generated_run"] = (authenticities.reshape(runs, X_syn.shape[0]).tolist())
+        results["alpha_p_c_per_evaluator_and_generated_run"] = alpha_p_cs.reshape(
+            runs, X_syn.shape[0], -1
+        ).tolist()
+        results["beta_c_c_per_evaluator_and_generated_run"] = beta_c_cs.reshape(
+            runs, X_syn.shape[0], -1
+        ).tolist()
+        results["Delta_precision_alphas_per_evaluator_and_generated_run"] = (
+            Delta_precision_alphas.reshape(runs, X_syn.shape[0]).tolist()
+        )
+        results["Delta_precision_betas_per_evaluator_and_generated_run"] = (
+            Delta_precision_betas.reshape(runs, X_syn.shape[0]).tolist()
+        )
+        results["authenticities_per_evaluator_and_generated_run"] = (
+            authenticities.reshape(runs, X_syn.shape[0]).tolist()
+        )
 
         results["alphas"] = alphas.tolist()
         results["alpha_p_c"] = alpha_p_cs.mean(0).tolist()

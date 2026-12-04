@@ -1,6 +1,20 @@
-"""
-evaluate.py: compares synthetic time-series data against real data. It runs model-based, feature-based and 
-distance-based metrics computed over one or more synthetic datasets, and optional plots / visualisations.
+"""Orchestrates model-based, feature-based, and distance-based synthetic time-series evaluation.
+
+Compares synthetic time-series datasets against real data across multiple evaluation
+families (RNN discriminative/predictive scores, TS2Vec embedding FID and
+alpha-precision/beta-coverage, marginal/autocorrelation/moment feature metrics, and
+Euclidean/DTW/cosine distance metrics), and generates diagnostic visualizations.
+
+Metric definitions and evaluation taxonomy follow:
+    - Yoon et al., "Time-series Generative Adversarial Networks," NeurIPS 2019
+      (discriminative and predictive scores, t-SNE visualization).
+    - Alaa et al., "How Faithful is your Synthetic Data? Sample-level Metrics for
+      Evaluating and Auditing Generative Models," ICML 2022
+      (alpha-precision, beta-coverage, authenticity).
+    - Yue et al., "TS2Vec: Towards Universal Representation of Time Series," AAAI 2022
+      (self-supervised time-series representations for FID and alpha-precision).
+    - Stenger et al., "STEB: In Search of the Best Evaluation Approach for Synthetic
+      Time Series," arXiv:2505.21160, 2025.
 """
 
 from typing import assert_type
@@ -11,35 +25,29 @@ from jaxtyping import Array
 
 from .utils import *
 
-"""
-FEATURE / DISTANCE METRICS:
-maps each metric name to an evaluation function taking (X, X_syn) (which represent real and synthetic data) 
-and returning a scalar. Metrics with extra settings are wrapped in jax.tree_util.Partial so they can be
-passed through jax.vmap.
-"""
-
 eval_metrics = {
-    "MDD": jax.tree_util.Partial(mdd, n_bins=50), # marginal distribution difference
-    "ACD": jax.tree_util.Partial(acd, max_lag=64), # autocorrelation difference
-    "SD": sd, # skewness difference
-    "KD": kd, # kurtosis difference
+    "MDD": jax.tree_util.Partial(mdd, n_bins=50),  # marginal distribution difference
+    "ACD": jax.tree_util.Partial(acd, max_lag=64),  # autocorrelation difference
+    "SD": sd,  # skewness difference
+    "KD": kd,  # kurtosis difference
     "autocorrelation": jax.tree_util.Partial(autocorrelation, max_lag=4),
-    "ED": ed, # euclidean distance
-    "DTW": dtw, # dynamic time warping distance
-    "acs": acs, # average cosine similarity
+    "ED": ed,  # euclidean distance
+    "DTW": dtw,  # dynamic time warping distance
+    "acs": acs,  # average cosine similarity
 }
 
 
-def eval(X: Array, X_syn: Array, metrics: list[str]):
-    """Compute feature- and distance-based evaluation metrics.
+def eval(X: Array, X_syn: Array, metrics: list[str]) -> dict:
+    """Computes vectorized feature- and distance-based metrics across generated runs.
 
     Args:
-        X: Real time-series data.
-        X_syn: Synthetic time-series datasets, with the first dimension representing the number of generated datasets.
-        metrics: Names of the metrics to evaluate.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_runs, num_samples, seq_len, feat_dim)`.
+        metrics: List of metric names to evaluate (subset of `eval_metrics` keys).
 
     Returns:
-        Dictionary containing the mean and standard deviation of each selected metric.
+        Dictionary mapping `{metric}_per_generated_run`, `{metric}_mean`, and `{metric}_std`
+        to their computed values across `num_runs`.
     """
     results = {}
     for j, (metric, fn) in enumerate(eval_metrics.items()):
@@ -61,18 +69,28 @@ def evaluate(
     runs: int = 5,
     **kwargs,
 ) -> dict:
-    """Evaluate synthetic data against real data.
- 
+    """Evaluates synthetic time-series datasets against real data across requested metrics and plots.
+
+    Runs RNN-based discriminative/predictive evaluators, trains TS2Vec encoders for
+    Fréchet Distance (`FID`) and `alpha_p` auditing, computes vectorized feature/distance
+    metrics via `eval`, and optionally saves PCA/t-SNE, KDE distribution, and
+    alpha-precision/beta-coverage figures.
+
     Args:
-        metrics: Names of the metrics to compute, defaults to all.
-        seed: Seed for the random key used by the model-based metrics.
-        runs: Number of repeated runs for the model-based metrics.
-        **kwargs: Additional options. `image_dir` is required for visualisation.
- 
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_runs, num_samples, seq_len, feat_dim)`.
+        metrics: Names of metrics and plots to compute. Defaults to all supported metrics:
+            `["discriminative_score", "predictive_score", "FID", "MDD", "ACD", "SD", "KD",
+            "ED", "DTW", "t-SNE", "Distribution", "alpha_p", "autocorrelation", "acs"]`.
+        seed: Integer seed used to construct the root JAX PRNG key and seed plots.
+        runs: Number of independent evaluator training runs for RNN and TS2Vec metrics.
+        **kwargs: Additional options; requires `image_dir` (str) whenever `"t-SNE"`,
+            `"Distribution"`, or `"alpha_p"` is included in `metrics`.
+
     Returns:
-        Dictionary mapping metric names to their values.
+        Dictionary aggregating scalar means, standard deviations, per-run lists, and
+        curve arrays for all requested metrics.
     """
-    
     if metrics is None:
         metrics = [
             "discriminative_score",
@@ -106,7 +124,9 @@ def evaluate(
         print("=" * 100)
         print("running model based evaluations")
         print("=" * 100)
-        subkey1, subkey2 = jax.random.split(key) # use separate random keys for the RNN and TS2Vec evaluations
+        subkey1, subkey2 = jax.random.split(
+            key
+        )  # use separate random keys for the RNN and TS2Vec evaluations
         results.update(
             rnn_models(
                 X,
@@ -137,16 +157,18 @@ def evaluate(
                 key=subkey2,
             )
         )
-    results.update(eval(X, X_syn, metrics)) # compute feature- and distance-based metrics, then merge results with model-based metrics
+    results.update(
+        eval(X, X_syn, metrics)
+    )  # compute feature- and distance-based metrics, then merge results with model-based metrics
 
     # generate plots
-    if "t-SNE" in metrics: # visualise real and synth data
+    if "t-SNE" in metrics:  # visualise real and synth data
         print("tsne plot")
         tsne_plot(X, X_syn, seed, kwargs["image_dir"])
-    if "Distribution" in metrics: # feature distributions between real & synth data
+    if "Distribution" in metrics:  # feature distributions between real & synth data
         print("distribution plot")
         distribution(X, X_syn, seed, kwargs["image_dir"])
-    if "alpha_p" in metrics: # alpha-precision
+    if "alpha_p" in metrics:  # alpha-precision
         print("alpha_p plot")
         alpha_p(
             results,

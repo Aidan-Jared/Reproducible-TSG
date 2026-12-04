@@ -8,7 +8,12 @@ from pathlib import Path
 
 
 def main():
-    models = {"timegan": "TimeGAN", "timevae": "TimeVAE", "ttsgan": "TTSGAN", "diffusionts": "DiffusionTS"}
+    models = {
+        "timegan": "TimeGAN",
+        "timevae": "TimeVAE",
+        "ttsgan": "TTSGAN",
+        "diffusionts": "DiffusionTS",
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset")
     parser.add_argument("model")
@@ -24,9 +29,7 @@ def main():
     if output.exists() or temporary.exists():
         raise FileExistsError(f"Inspect existing result or temporary file: {output}")
 
-    expected_files = [
-        f"{models[args.model]}_{seed}.npy" for seed in (1001, 1002, 1003)
-    ]
+    expected_files = [f"{models[args.model]}_{seed}.npy" for seed in (1001, 1002, 1003)]
     results = {"synthetic_files": expected_files}
     stage_files = []
 
@@ -49,16 +52,14 @@ def main():
         if len(rows) != 5 or any(len(row) != 3 for row in rows):
             raise ValueError(f"Unexpected evaluator scores for {metric}")
 
-    for metric in ("MDD", "ACD", "SD", "KD", "ED", "DTW",
-                   "autocorrelation", "acs"):
+    for metric in ("MDD", "ACD", "SD", "KD", "ED", "DTW", "autocorrelation", "acs"):
         if len(results[f"{metric}_per_generated_run"]) != 3:
             raise ValueError(f"Unexpected generated-seed scores for {metric}")
 
     for metric in ("alpha_p_c", "beta_c_c"):
         rows = results[f"{metric}_per_evaluator_and_generated_run"]
         if len(rows) != 5 or any(
-            len(row) != 3 or any(len(curve) != 30 for curve in row)
-            for row in rows
+            len(row) != 3 or any(len(curve) != 30 for curve in row) for row in rows
         ):
             raise ValueError(f"Unexpected curves for {metric}")
 

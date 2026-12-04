@@ -1,6 +1,8 @@
-"""
-plot_metrics.py: provides visualisations for comparing real and synthetic time-series data.
-Includes PCA, t-SNE, distribution and alpha-precision plots.
+"""Diagnostic visualization utilities for comparing real and synthetic time-series datasets.
+
+Generates side-by-side PCA and t-SNE projections with cross-run error bars (`tsne_plot`),
+kernel density estimate (KDE) value distribution comparisons (`distribution`), and
+alpha-precision / beta-coverage audit curves (`alpha_p`), exporting both PDF and PNG files.
 """
 
 import os
@@ -14,7 +16,7 @@ from scipy.stats import gaussian_kde
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
-C_REAL, C_SYN = "C0", "C1" # consistent colours
+C_REAL, C_SYN = "C0", "C1"  # consistent colours
 
 plt.rcParams.update(
     {
@@ -28,30 +30,30 @@ plt.rcParams.update(
 
 
 def _subsample(X, n_max, key):
-    """Randomly subsample a dataset without replacement.
+    """Randomly subsamples up to `n_max` sequences without replacement.
 
     Args:
-        X: Input dataset.
-        n_max: Maximum number of samples to select.
-        key: JAX random key.
+        X: Input dataset array of shape `(num_samples, ...)`.
+        n_max: Maximum number of samples to retain.
+        key: JAX PRNG key for index sampling.
 
     Returns:
-        Randomly selected samples.
+        Subsampled array of shape `(min(n_max, num_samples), ...)`.
     """
     idx = jr.choice(key, X.shape[0], shape=(min(n_max, X.shape[0]),), replace=False)
     return X[idx]
 
 
 def _save(fig, out_dir, name):
-    """Save a figure as PDF and PNG.
+    """Saves a Matplotlib figure as both a vector PDF and a 200-DPI PNG, then closes it.
 
     Args:
-        fig: Matplotlib figure.
-        out_dir: Directory in which to save the figure.
-        name: Output PDF filename.
+        fig: Matplotlib `Figure` object.
+        out_dir: Target output directory path.
+        name: Output PDF filename (e.g., `"tsne_seed_0.pdf"`).
 
     Returns:
-        Path to the saved PDF file.
+        Full file path to the saved PDF file.
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, name)
@@ -62,34 +64,48 @@ def _save(fig, out_dir, name):
 
 
 def _scatter(ax, res, n_real, title, xlabel="", ylabel="", err=None):
-    """Plot real and synthetic embeddings.
+    """Plots 2D scatter embeddings of real and synthetic points with optional error bars.
 
     Args:
-        ax: Matplotlib axes.
-        res: Combined real and synthetic two-dimensional embeddings.
-        n_real: Number of real embeddings.
-        title: Plot title.
-        xlabel: X-axis label.
-        ylabel: Y-axis label.
-        err: Optional standard deviations for synthetic embedding coordinates.
+        ax: Matplotlib `Axes` instance.
+        res: Combined 2D embedding array of shape `(n_real + n_syn, 2)`.
+        n_real: Number of leading rows in `res` corresponding to real samples.
+        title: Axes title string.
+        xlabel: Optional x-axis label.
+        ylabel: Optional y-axis label.
+        err: Optional array of shape `(n_syn, 2)` specifying x/y standard deviations
+            across generated runs for synthetic points.
     """
     # err: (n_syn, 2) std in x/y for the generated points
     if err is not None:
         syn_xy = res[n_real:]
         ax.errorbar(
-            syn_xy[:, 0], syn_xy[:, 1],
-            xerr=err[:, 0], yerr=err[:, 1],
-            fmt="none", ecolor=C_SYN, elinewidth=0.4, alpha=0.25,
-            capsize=0, zorder=1, rasterized=True,
+            syn_xy[:, 0],
+            syn_xy[:, 1],
+            xerr=err[:, 0],
+            yerr=err[:, 1],
+            fmt="none",
+            ecolor=C_SYN,
+            elinewidth=0.4,
+            alpha=0.25,
+            capsize=0,
+            zorder=1,
+            rasterized=True,
         )
     for sl, c, lab in [
         (slice(0, n_real), C_REAL, "Original"),
         (slice(n_real, None), C_SYN, "Generated"),
     ]:
         ax.scatter(
-            res[sl, 0], res[sl, 1],
-            c=c, s=6, alpha=0.5, linewidths=0,
-            label=lab, rasterized=True, zorder=2,
+            res[sl, 0],
+            res[sl, 1],
+            c=c,
+            s=6,
+            alpha=0.5,
+            linewidths=0,
+            label=lab,
+            rasterized=True,
+            zorder=2,
         )
     ax.set_title(title)
     ax.set_xticks([])
@@ -110,21 +126,26 @@ def tsne_plot(
     summary: str = "flatten",
     show_err: bool = True,
 ):
-    """Visualise real and synthetic data using PCA and t-SNE.
+    """Visualizes real and synthetic time series via side-by-side PCA and t-SNE projections.
+
+    Fits PCA exclusively on real samples and projects each synthetic draw, while computing
+    a joint t-SNE embedding across real data and all synthetic draws to display mean
+    locations and cross-run standard deviations.
 
     Args:
-        X: Real time-series data.
-        X_syn: Synthetic time-series datasets.
-        seed: Random seed for subsampling and t-SNE.
-        out_dir: Directory to save the plot to.
-        n_max: Maximum number of samples to use from each dataset.
-        perplexity: t-SNE perplexity parameter.
-        summary: Representation used for dimensionality reduction.
-            "flatten" preserves temporal and feature information, while "feature_mean" averages across features at each time step.
-        show_err: Whether to display standard deviations across synthetic datasets.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_runs, num_samples, seq_len, feat_dim)`.
+        seed: Integer random seed for subsampling and t-SNE initialization.
+        out_dir: Directory path where `tsne_seed_{seed}.pdf` and `.png` are saved.
+        n_max: Maximum number of sequences subsampled per dataset (defaults to `1000`).
+        perplexity: Perplexity hyperparameter for `sklearn.manifold.TSNE`.
+        summary: Sequence summarization mode prior to projection: `"flatten"` reshapes to
+            `(n, seq_len * feat_dim)`, whereas `"feature_mean"` averages across features
+            to `(n, seq_len)`.
+        show_err: If `True`, plots x/y error bars representing standard deviation across runs.
 
     Returns:
-        Path to figure.
+        Path to the saved PDF figure.
     """
     key = jr.PRNGKey(seed)
     real, syn = (
@@ -168,19 +189,32 @@ def tsne_plot(
     fig, axes = plt.subplots(1, 2, figsize=(6.5, 3.2))
     ev = pca.explained_variance_ratio_
     _scatter(
-        axes[0], pca_res, n_real, "PCA", f"PC1 ({ev[0]:.0%})", f"PC2 ({ev[1]:.0%})",
+        axes[0],
+        pca_res,
+        n_real,
+        "PCA",
+        f"PC1 ({ev[0]:.0%})",
+        f"PC2 ({ev[1]:.0%})",
         err=syn_pca_std if show_err else None,
     )
     _scatter(
-        axes[1], tsne_res, n_real, "t-SNE",
+        axes[1],
+        tsne_res,
+        n_real,
+        "t-SNE",
         err=syn_tsne_std if show_err else None,
     )
 
     fig.suptitle(out_dir.split("/")[-2])
     h, l = axes[0].get_legend_handles_labels()
     leg = fig.legend(
-        h, l, loc="lower center", ncol=2, frameon=False,
-        markerscale=3, bbox_to_anchor=(0.5, -0.04),
+        h,
+        l,
+        loc="lower center",
+        ncol=2,
+        frameon=False,
+        markerscale=3,
+        bbox_to_anchor=(0.5, -0.04),
     )
     for lh in leg.legend_handles:
         lh.set_alpha(1)
@@ -191,35 +225,42 @@ def tsne_plot(
 def distribution(
     X, X_syn, seed: int, out_dir: str, n_max: int = 1000, value_range=(0, 1)
 ):
-    """Compare real and synthetic value distributions using KDE plots.
+    """Plots empirical Gaussian KDE curves comparing flattened real and synthetic values.
 
     Args:
-        seed: Random seed for subsampling.
-        n_max: Maximum number of samples to use from each dataset.
-        value_range: Range over which to evaluate the density estimates.
-            If None, the range is determined from the observed data.
+        X: Real time-series dataset of shape `(num_samples, seq_len, feat_dim)`.
+        X_syn: Synthetic time-series datasets of shape `(num_runs, num_samples, seq_len, feat_dim)`.
+        seed: Integer random seed for subsampling and output filename.
+        out_dir: Directory path where `distribution_seed_{seed}.pdf` and `.png` are saved.
+        n_max: Maximum number of sequences subsampled per dataset (defaults to `1000`).
+        value_range: Tuple `(low, high)` specifying the evaluation grid range. If `None`,
+            inferred from the global min and max of `real` and `syn`.
 
     Returns:
-        Path to figure.
+        Path to the saved PDF figure.
     """
     key = jr.PRNGKey(seed)
     # rng = np.random.default_rng(seed)
     real = _subsample(X, n_max, key).ravel()  # all values, not per-sample means
-    syn = vmap(_subsample, in_axes=(0, None, None))(X_syn, n_max, key).reshape(X_syn.shape[0], -1)
+    syn = vmap(_subsample, in_axes=(0, None, None))(X_syn, n_max, key).reshape(
+        X_syn.shape[0], -1
+    )
     real = np.asarray(real)
     syn = np.asarray(syn)
 
-    lo, hi = value_range if value_range is not None else (
-        min(real.min(), syn.min()), max(real.max(), syn.max())
+    lo, hi = (
+        value_range
+        if value_range is not None
+        else (min(real.min(), syn.min()), max(real.max(), syn.max()))
     )
     grid = np.linspace(lo, hi, 512)
 
     syn_dens = np.stack([gaussian_kde(s)(grid) for s in syn])  # (S, 512)
     syn_mean, syn_std = syn_dens.mean(0), syn_dens.std(0)
-    
+
     fig, ax = plt.subplots(figsize=(3.3, 2.6))
     fig.suptitle(out_dir.split("/")[-2])
-    
+
     ax.plot(grid, gaussian_kde(real)(grid), color=C_REAL, lw=2, label="Original")
     ax.plot(grid, syn_mean, color=C_SYN, lw=2, ls="--", label="Generated")
     ax.fill_between(
@@ -231,20 +272,22 @@ def distribution(
         linewidth=0,
     )
     ax.set_xlim(lo, hi)
-    ax.set_ylim(bottom=0) 
+    ax.set_ylim(bottom=0)
     return _save(fig, out_dir, f"distribution_seed_{seed}.pdf")
 
 
 def alpha_p(results: dict, seed: int, out_dir: str, label: str = "Generated"):
-    """Plot alpha-precision and beta-coverage curves.
+    """Plots alpha-precision and beta-coverage diagnostic curves with +/- 1 std bands.
 
     Args:
-        results: Evaluation results containing alpha values, precision and coverage curves, and their standard deviations.
-        seed: Evaluation seed used in the output filename.
-        label: Label for the synthetic data.
+        results: Evaluation dictionary returned by `evaluate` / `ts2vec_metrics` containing
+            `"alphas"`, `"alpha_p_c"`, `"alpha_p_c_std"`, `"beta_c_c"`, and `"beta_c_c_std"`.
+        seed: Integer evaluation seed used in the output filename.
+        out_dir: Directory path where `alpha_precision_seed_{seed}.pdf` and `.png` are saved.
+        label: Legend label for the evaluated synthetic model curve.
 
     Returns:
-        Path to figure.
+        Path to the saved PDF figure.
     """
     alphas = np.asarray(results["alphas"])
     panels = [

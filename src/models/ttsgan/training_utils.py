@@ -1,5 +1,14 @@
-import os
-import sys
+"""JAX/Equinox implementation of TTS-GAN (Transformer-based Time-Series GAN).
+
+Based on the paper:
+    Xiaomin Li, Vangelis Metsis, Huangyingrui Wang, and Anne Hee Hiong Ngu,
+    "TTS-GAN: A Transformer-based Time-Series Generative Adversarial Network,"
+    in *Artificial Intelligence in Medicine (AIME)*, pp. 133–143, 2022.
+    arXiv: https://arxiv.org/abs/2202.02691
+
+Adapted from the official PyTorch implementation:
+    https://github.com/imics-lab/tts-gan
+"""
 
 import equinox as eqx
 import jax
@@ -19,31 +28,62 @@ from tqdm import tqdm
 from src.models.utils import make_manager, restore, save
 from src.utils import Dataset, Sharding, dataloader
 
-sys.path.insert(0, os.getcwd())
-
 from .TTSGAN import Discriminator, Generator
 
 
 @jax.tree_util.Partial(jax.vmap, in_axes=(None, 0, 0))
-def forward(model: Generator | Discriminator, x: Array, key: PRNGKeyArray):
+def forward(model: Generator | Discriminator, x: Array, key: PRNGKeyArray) -> Array:
+    """Vectorizes a single-example `Generator` or `Discriminator` forward pass over a batch.
+
+    Args:
+        model: Equinox `Generator` or `Discriminator` instance.
+        x: Batched input tensor of shape `(batch_size, ...)`.
+        key: Batch of JAX PRNG keys of shape `(batch_size, 2)`.
+
+    Returns:
+        Batched model outputs of shape `(batch_size, ...)`.
+    """
     return model(x, key=key)
 
 
-def hinge_loss(real_val: Array, fake_val: Array):
+def hinge_loss(real_val: Array, fake_val: Array) -> Array:
+    """Computes the hinge adversarial loss for the discriminator.
+
+    Args:
+        real_val: Discriminator logits on real samples.
+        fake_val: Discriminator logits on generated samples.
+
+    Returns:
+        Scalar discriminator hinge loss.
+    """
     return jnp.mean(jax.nn.relu(1.0 - real_val) + jnp.mean(jax.nn.relu(1.0 + fake_val)))
 
 
-# def bce(y: Array, x: Array):
-#     return jnp.mean(-(y * jnp.log(x) + (1 - y) * jnp.log(1 - x)))
+def standard_loss_disc(real_val: Array, fake_val: Array) -> Array:
+    """Computes binary cross-entropy discriminator loss with one-sided label smoothing (0.9 / 0.1).
 
+    Args:
+        real_val: Discriminator logits on real samples.
+        fake_val: Discriminator logits on generated samples.
 
-def standard_loss_disc(real_val: Array, fake_val: Array):
+    Returns:
+        Scalar binary cross-entropy discriminator loss.
+    """
     return jnp.mean(
         sigmoid_binary_cross_entropy(real_val, jnp.full_like(real_val, 0.9))
     ) + jnp.mean(sigmoid_binary_cross_entropy(fake_val, jnp.full_like(fake_val, 0.1)))
 
 
-def lsgan_dis(real_val: Array, fake_val: Array):
+def lsgan_dis(real_val: Array, fake_val: Array) -> Array:
+    """Computes the Least Squares GAN (LSGAN) loss for the discriminator.
+
+    Args:
+        real_val: Discriminator outputs on real samples of shape `(batch_size, 1)`.
+        fake_val: Discriminator outputs on fake samples of shape `(batch_size, 1)`.
+
+    Returns:
+        Scalar sum of mean squared errors against targets `1.0` (real) and `0.0` (fake).
+    """
     real = jnp.full((real_val.shape[0],), 1.0, dtype=jnp.float32)
     fake = jnp.full((fake_val.shape[0],), 0.0, dtype=jnp.float32)
 
@@ -55,7 +95,19 @@ def lsgan_dis(real_val: Array, fake_val: Array):
 
 def grad_pen(
     D: Discriminator, real: Array, fake: Array, phi: float, *, key: PRNGKeyArray
-):
+) -> Array:
+    """Computes the WGAN-GP gradient penalty along random interpolations between real and fake data.
+
+    Args:
+        D: Discriminator model.
+        real: Batch of real time series of shape `(batch_size, seq_len, channels)`.
+        fake: Batch of generated time series of shape `(batch_size, seq_len, channels)`.
+        phi: Target gradient norm scale factor (typically `1.0`).
+        key: JAX PRNG key for interpolation coefficients and discriminator dropout.
+
+    Returns:
+        Scalar mean squared deviation of gradient L2 norms from `phi`.
+    """
     k1, k2 = jax.random.split(key)
     alpha = jax.random.uniform(
         k1, shape=(real.shape[0],) + (1,) * (real.ndim - 1), dtype=real.dtype
@@ -83,7 +135,23 @@ def wgangp_disc(
     phi: float,
     *,
     key: PRNGKeyArray,
-):
+) -> Array:
+    """Computes the Wasserstein GAN with Gradient Penalty (WGAN-GP) discriminator loss.
+
+    Includes an additional drift regularization term `mean(real_val)^2 + 1e-3`.
+
+    Args:
+        real_val: Discriminator critic scores on real samples.
+        fake_val: Discriminator critic scores on generated samples.
+        disc: Discriminator model used to compute input gradients.
+        x: Real input batch.
+        fake: Generated fake batch.
+        phi: Gradient norm target scale factor.
+        key: JAX PRNG key forwarded to `grad_pen`.
+
+    Returns:
+        Scalar WGAN-GP discriminator loss.
+    """
     penalty = grad_pen(disc, x, fake, phi, key=key)
 
     d_loss = -jnp.mean(real_val) + jnp.mean(fake_val) + penalty * 10 / (phi**2)
@@ -99,7 +167,23 @@ def disc_step(
     *,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> Array | None:
+    """Computes the discriminator loss for a single training batch.
+
+    Generates detached fake samples from `z` and evaluates the selected adversarial loss
+    (`"hinge"`, `"standard"`, `"lsgan"`, `"wgangp"`, or `"wgangp-mode"`).
+
+    Args:
+        disc: Discriminator model.
+        gen: Generator model (frozen via `stop_gradient`).
+        x: Batch of real time series of shape `(batch_size, seq_len, channels)`.
+        z: Batch of latent noise vectors of shape `(batch_size, latent_dim)`.
+        key: JAX PRNG key for forward passes and gradient penalty.
+        **kwargs: Training hyperparameters containing `"loss"` and optionally `"phi"`.
+
+    Returns:
+        Scalar discriminator loss array, or `None` if `kwargs["loss"]` is unrecognized.
+    """
     key, *keys = jax.random.split(key, x.shape[0] + 1)
     keys = jnp.stack(keys)
     real_validity = forward(disc, x, keys)
@@ -123,16 +207,46 @@ def disc_step(
         )
 
 
-def standard_loss_gen(fake_val: Array):
+def standard_loss_gen(fake_val: Array) -> Array:
+    """Computes non-saturating binary cross-entropy loss for the generator.
+
+    Args:
+        fake_val: Discriminator logits on generated samples.
+
+    Returns:
+        Scalar generator BCE loss against target `1.0`.
+    """
     return jnp.mean(sigmoid_binary_cross_entropy(fake_val, jnp.ones_like(fake_val)))
 
 
-def lsgan_gen(fake_val: Array):
+def lsgan_gen(fake_val: Array) -> Array:
+    """Computes the Least Squares GAN (LSGAN) loss for the generator.
+
+    Args:
+        fake_val: Discriminator outputs on generated samples of shape `(batch_size, 1)`.
+
+    Returns:
+        Scalar mean squared error against target `1.0`.
+    """
     real = jnp.full((fake_val.shape[0], fake_val.shape[1]), 1.0, dtype=jnp.float32)
     return jnp.mean((fake_val - real) ** 2)
 
 
-def wgangp_gen(gen_img: Array, fake_val: Array, z: Array, **kwargs):
+def wgangp_gen(gen_img: Array, fake_val: Array, z: Array, **kwargs) -> Array:
+    """Computes WGAN-GP generator loss with mode-seeking diversity regularization.
+
+    Encourages diverse outputs by maximizing the ratio of pairwise output distances
+    to pairwise latent distances between split halves of the batch.
+
+    Args:
+        gen_img: Generated samples of shape `(gen_batch_size, seq_len, channels)`.
+        fake_val: Discriminator critic scores on `gen_img`.
+        z: Latent noise vectors of shape `(gen_batch_size, latent_dim)`.
+        **kwargs: Hyperparameters containing `"gen_batch_size"`.
+
+    Returns:
+        Scalar WGAN-GP mode-seeking generator loss.
+    """
     fake1 = gen_img[kwargs["gen_batch_size"] // 2 :]
     fake2 = gen_img[: kwargs["gen_batch_size"] // 2]
     z1 = z[kwargs["gen_batch_size"] // 2 :]
@@ -149,7 +263,19 @@ def gen_step(
     *,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> Array:
+    """Computes the generator loss over `accumulated_times` gradient accumulation steps.
+
+    Args:
+        gen: Generator model.
+        disc: Discriminator model.
+        key: JAX PRNG key for latent sampling and forward passes.
+        **kwargs: Hyperparameters including `"accumulated_times"`, `"gen_batch_size"`,
+            `"latent_dim"`, and `"loss"`.
+
+    Returns:
+        Scalar accumulated generator loss.
+    """
     loss = jnp.array([0], dtype=jnp.float32)
     for _ in range(kwargs["accumulated_times"]):
         key, subkey1, subkey2, subkey3 = jax.random.split(key, 4)
@@ -186,7 +312,24 @@ def train_step(
     *,
     key: PRNGKeyArray,
     **kwargs,
-) -> tuple[Array, Array, Generator, Discriminator, PyTree, PyTree]:
+) -> tuple[Array | None, Array, Generator, Discriminator, PyTree, PyTree]:
+    """Executes one joint JIT-compiled optimization step for the discriminator and generator.
+
+    Args:
+        gen: Current `Generator` model.
+        disc: Current `Discriminator` model.
+        X: Batch of real time series of shape `(batch_size, seq_len, channels)`.
+        g_optim: Optax optimizer transformation for the generator.
+        d_optim: Optax optimizer transformation for the discriminator.
+        g_opt_state: Current Optax optimizer state for the generator.
+        d_opt_state: Current Optax optimizer state for the discriminator.
+        key: JAX PRNG key for noise sampling and stochastic layers.
+        **kwargs: Training hyperparameters forwarded to `disc_step` and `gen_step`.
+
+    Returns:
+        A 6-tuple `(d_loss, g_loss, gen, disc, g_opt_state, d_opt_state)` containing
+        the scalar losses, updated models, and updated optimizer states.
+    """
     k1, k2 = jax.random.split(key)
     z = jax.random.normal(k1, (X.shape[0], kwargs["latent_dim"]))
 
@@ -215,12 +358,46 @@ def train_TTSGAN(
     train_ds: Dataset,
     test_ds: Dataset,
     lr: float,
-    print_every: int = 100,
     *,
     seed: int,
     key: PRNGKeyArray,
     **kwargs,
-):
+) -> Generator:
+    """Trains a TTS-GAN model with checkpointing, device replication, and validation evaluation.
+
+    Initializes the `Generator` and `Discriminator`, configures Optax optimizers with
+    gradient norm clipping and optional linear decay schedules, restores from any existing
+    Orbax checkpoint, runs the training loop across epochs, and returns the trained
+    `Generator` in inference mode.
+
+    Args:
+        train_ds: Training `Dataset` containing sequences of shape `(N, seq_len, feat_dim)`.
+        test_ds: Validation/test `Dataset` evaluated at the end of each epoch using LSGAN loss.
+        lr: Base learning rate for the generator.
+        seed: Integer random seed for deterministic data shuffling.
+        key: JAX PRNG key for model initialization, sampling, and training steps.
+        **kwargs: Training configuration dictionary requiring keys:
+            - `batch_size` (int): Training and evaluation mini-batch size.
+            - `patch_size` (int): Temporal patch size for generator/discriminator.
+            - `latent_dim` (int): Dimensionality of generator latent noise.
+            - `dropout` (float): Dropout probability for attention and MLP blocks.
+            - `lr_schedule` (str | None): If `None`, uses constant LR; otherwise linear decay to 0.
+            - `d_lr` (float): Base learning rate for the discriminator.
+            - `max_iter` (int): Total training iterations used to compute epoch count and LR schedule.
+            - `optimizer` (str): Optimizer choice (`"adam"` or `"adamw"`).
+            - `b1`, `b2` (float): Adam beta parameters (when `optimizer == "adam"`).
+            - `weight_decay` (float): Weight decay coefficient (when `optimizer == "adamw"`).
+            - `dir` (str): Directory path for saving/restoring checkpoints.
+            - `every` (int): Checkpoint save frequency in epochs.
+            - `keep` (int): Maximum number of checkpoints to retain.
+            - `loss` (str): Adversarial loss objective (`"hinge"`, `"standard"`, `"lsgan"`, `"wgangp"`, `"wgangp-mode"`).
+            - `accumulated_times` (int): Gradient accumulation steps per generator update.
+            - `gen_batch_size` (int): Batch size per generator accumulation step.
+            - `phi` (float, optional): Gradient penalty target norm for WGAN-GP losses.
+
+    Returns:
+        The trained `Generator` module set to inference mode (`inference=True`).
+    """
     key, subkey1, subkey2 = jax.random.split(key, 3)
     seq_len = train_ds._data.shape[-2]
     feat_dim = train_ds._data.shape[-1]
@@ -340,7 +517,7 @@ def train_TTSGAN(
             save(
                 mgr,
                 step + 1,
-                (gen, disc),
+                (gen, disc),  # ty: ignore[invalid-argument-type]
                 (g_opt_state, d_opt_state),
                 key,
                 train_it,
@@ -375,8 +552,14 @@ def train_TTSGAN(
     if not meta.get("done", False):
         meta["done"] = True
         save(
-            mgr, epochs + 1, (gen, disc), (g_opt_state, d_opt_state),
-            key, train_it, force=True, **meta,
+            mgr,
+            epochs + 1,
+            (gen, disc),  # ty: ignore[invalid-argument-type]
+            (g_opt_state, d_opt_state),
+            key,
+            train_it,
+            force=True,
+            **meta,
         )
     mgr.wait_until_finished()
     gen = eqx.nn.inference_mode(gen, True)

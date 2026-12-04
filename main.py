@@ -1,16 +1,19 @@
-"""
-main.py: entry point for running time-series experiments.
- 
-Handles experiment configuration, model training, synthetic data generation,
-and evaluation. Experiment settings are provided through Hydra configuration
-files.
+"""Hydra CLI entry point for orchestrating time-series synthetic data experiments.
+
+Supports three execution modes configured via Hydra (`cfg.mode.name`):
+    - `pseudo`: Runs STEB-style intensity-modulated pseudo-generators combining real
+      training data and pre-generated synthetic data (`run_generators`).
+    - `train`: Trains a generative time-series model, samples synthetic sequences, and
+      persists both the generated `.npy` dataset and wall-clock timing metrics.
+    - `evaluate`: Evaluates saved synthetic sample runs against the original training
+      split across model-, feature-, and distance-based metrics and diagnostic plots.
 """
 
+import glob
 import json
 import logging
 import os
 from time import time
-import glob
 
 import jax
 import jax.numpy as jnp
@@ -30,16 +33,22 @@ from src.utils import Dataset, generate, load_npy_glob
 
 
 @hydra.main(version_base=None, config_path="conf", config_name="config")
-def main(cfg: DictConfig):
-    """Run a time-series experiment using the specified config.
- 
-    Does one of the following:
-        pseudo: Trains a model using real and pre-generated synthetic data.
-        train: Trains a generative model, generates synthetic data, and saves the generated samples and execution times.
-        evaluate: Evaluates generated synthetic data against the original training data and saves the results.
- 
+def main(cfg: DictConfig) -> None:
+    """Executes the configured time-series experiment workflow (`pseudo`, `train`, or `evaluate`).
+
+    Resolves Hydra configuration dictionaries and dispatches to the active mode:
+        - `pseudo`: Loads real training windows (`Dataset`) and pre-generated synthetic
+          samples (`{root}/syn/{dataset}/{model}_{seed}.npy`) and invokes `cfg.mode._target_`.
+        - `train`: Instantiates train/validation `Dataset` splits, trains the target model
+          via `cfg.model._target_`, samples synthetic data with `generate`, and writes
+          `{root}/syn/{dataset}/{name}_{seed}.npy` alongside `{cfg.save}_metrics.json`.
+        - `evaluate`: Loads real training windows and matching synthetic `.npy` runs
+          (either standard model outputs or `pseudo` intensity sweeps when `cfg.mode.kappa`
+          is set), runs `evaluate`, and writes results to `{cfg.save}_evaluation.json`.
+
     Args:
-        cfg: Hydra configuration containing dataset, model, checkpoint,  experiment mode, random seed, and output settings.
+        cfg: Hydra `DictConfig` specifying `dataset`, `model`, `checkpoint`, `mode`,
+            `evaluate`, `seed`, and `save` paths.
     """
     print(OmegaConf.to_yaml(cfg, resolve=True))
     # convert config sections to plain dictionaries
@@ -102,7 +111,12 @@ def main(cfg: DictConfig):
 
         # time sample generation
         start = time()
-        syn_data = generate(model, train_ds._data, key=subkey2,  batch_size=cfg.model.get("gen_batch_size"),)
+        syn_data = generate(
+            model,
+            train_ds._data,
+            key=subkey2,
+            batch_size=cfg.model.get("gen_batch_size"),
+        )
         end = time()
 
         gen_time = end - start
@@ -147,7 +161,9 @@ def main(cfg: DictConfig):
             )
         X_syn = load_npy_glob(syn_dir)
         results = evaluate(X, X_syn, seed=cfg.seed, **cfg.mode)
-        results["synthetic_files"] = [os.path.basename(path) for path in sorted(glob.glob(syn_dir))]
+        results["synthetic_files"] = [
+            os.path.basename(path) for path in sorted(glob.glob(syn_dir))
+        ]
 
         evaluation_path = cfg.save + "_evaluation.json"
         os.makedirs(os.path.dirname(evaluation_path) or ".", exist_ok=True)
