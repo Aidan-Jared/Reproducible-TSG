@@ -1,0 +1,13 @@
+_target_: src.models.train_node
+name: node
+n_gru_units: 100
+n_units: 100
+batch_size: 50
+gen_layers: 3
+rec_layers: 3
+total_iterations: 300
+lr: 0.01
+kl_max: 1.0
+kl_wait: 10
+n_traj_samples: 3
+obsrv_std: 0.1

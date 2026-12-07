@@ -6,7 +6,6 @@ from optax import (
     GradientTransformationExtraArgs,
     adamax,
     chain,
-    kl_divergence,
     linear_schedule,
     scale_by_schedule,
 )
@@ -16,19 +15,6 @@ from src.models.utils import make_manager, restore, save
 from utils import Dataset, Sharding, dataloader
 
 from .model import LatentODE
-
-
-@jax.tree_util.Partial(jax.vmap, in_axes=(None, None, 0, 0))
-def model_forward(
-    model: LatentODE,
-    time_steps: Array,
-    truth: Array,
-    n_traj_samples: int,
-    key: PRNGKeyArray,
-) -> tuple[Array, Array, Array, Array]:
-    return model.get_reconstruction(
-        time_steps, truth, time_steps, n_traj_samples=n_traj_samples, mask=None, key=key
-    )
 
 
 def gaussian_log_prob(
@@ -89,44 +75,12 @@ def mean_sq_error(truth: Array, pred_y: Array, mask: Array | None = None):
     return res.mean()
 
 
-def loss_fn(
-    truth: Array,
-    pred_y: Array,
-    first_point_mu: Array,
-    first_point_std: Array,
-    obsrv_std: Array,
-    kl_coef: Array,  # has a warm up so is an array to allow for jitting
-    mask: Array | None = None,
-    *,
-    key: PRNGKeyArray,
+def elbo_single(
+    pred: Array, truth: Array, mu: Array, std: Array, obsrv_std: Array, kl_coef: Array
 ):
-    truth_rep = truth.repeat(jnp.array([pred_y.shape[0], 1, 1, 1]))
-
-    if mask is not None:
-        mask = mask.repeat(jnp.array([pred_y.shape[0], 1, 1, 1]))
-    n_traj_samples, n_traj, n_timepoints, n_dim = truth.shape
-    pred_y_e = jnp.expand_dims(pred_y, 0)
-    truth_e = jnp.expand_dims(truth_rep, 0)
-    pred_y_flat = pred_y_e.reshape(n_traj_samples * n_traj, n_timepoints * n_dim)
-    truth_flat = truth_e.reshape(n_traj_samples * n_traj, n_timepoints * n_dim)
-
-    k1, k2 = jax.random.split(key)
-
-    fp_dist = (
-        jax.random.normal(k1, first_point_mu.shape) + first_point_mu
-    ) * first_point_std
-
-    kl = jnp.mean(kl_divergence(fp_dist, jax.random.normal(k2)), (1, 2)) * kl_coef
-
-    rec_likelihood = gaussian_likelihood(
-        truth_flat, pred_y_flat, obsrv_std, n_traj_samples, n_traj, mask
-    )
-
-    # mse = mean_sq_error(truth_flat, pred_y_flat, mask=mask)
-
-    loss = -jnp.log(jnp.sum(jnp.exp(rec_likelihood - kl), 0))
-
-    return jnp.mean(loss)
+    ll = jax.scipy.stats.norm.logpdf(truth, pred, obsrv_std).mean((-1, -2))
+    kl = 0.5 * (std**2 + mu**2 - 1 - 2 * jnp.log(std + 1e-8)).mean()
+    return -jax.nn.logsumexp(ll - kl * kl_coef)
 
 
 @eqx.filter_jit
@@ -139,20 +93,21 @@ def loss_step(
     *,
     key: PRNGKeyArray,
 ):
-    time_steps = jnp.arange(0, truth.shape[1], dtype=jnp.float32)
+    time_steps = jnp.arange(0, truth.shape[1], dtype=jnp.float32) / truth.shape[1]
 
     key, subkey = jax.random.split(key)
 
     keys = jax.random.split(subkey, truth.shape[0])
-
-    pred_y, first_point_mu, first_point_std, first_point_enc = model_forward(
-        model, truth, time_steps, n_traj_samples, keys
+    fwd = jax.vmap(
+        lambda x, k: model.get_reconstruction(
+            time_steps, x, time_steps, n_traj_samples=n_traj_samples, key=k
+        )
     )
-    loss = loss_fn(
-        truth, pred_y, first_point_mu, first_point_std, obsrv_std, kl_coef, key=key
+    pred, mu, std, _ = fwd(truth, keys)
+    loss = jax.vmap(elbo_single, in_axes=(0, 0, 0, 0, None, None))(
+        pred, truth, mu, std, obsrv_std, kl_coef
     )
-
-    return loss
+    return loss.mean()
 
 
 @eqx.filter_jit
@@ -204,14 +159,20 @@ def train_node(
         shard=shard,
     )
 
-    n_batches = train_ds._data // kwargs["batch_size"]
-    epochs = total_iterations * n_batches
-
     train_it = iter(train)
 
     subkey, key = jax.random.split(key)
 
-    model = LatentODE(**kwargs, key=subkey)
+    input_dim = train_ds._data[0].shape[-1]
+
+    model = LatentODE(
+        input_dim=input_dim,
+        latent_dim=input_dim,
+        n_rec_dims=input_dim * 2,
+        enc_input_dims=input_dim * 2,
+        **kwargs,
+        key=subkey,
+    )
     schedule = linear_schedule(kwargs["lr"], kwargs["lr"] / 10, 100)
     optim = chain(adamax(kwargs["lr"]), scale_by_schedule(schedule))
 
@@ -227,32 +188,27 @@ def train_node(
     opt_state = shard.replicate(state["opt"])
     key = shard.replicate(state["key"])
 
-    if not "kl_coef" in meta:
-        meta["kl_coef"] = kwargs["kl_coef"]
-        meta["kl_warmup"] = 1
-    kl_coef = jnp.array(meta["kl_coef"])
-
-    if start < epochs:
-        pbar = tqdm(range(start, epochs), total=epochs - start, desc="training")
+    if start < total_iterations:
+        pbar = tqdm(
+            range(start, total_iterations),
+            total=total_iterations - start,
+            desc="training",
+        )
         for step in pbar:
             train_loss = []
             test_loss = []
 
+            if step < kwargs["kl_wait"]:
+                kl_coef = jnp.array([0.0])
+            else:
+                kl_coef = kwargs["kl_max"] * jnp.array(
+                    [0.01 ** (step - kwargs["kl_wait"])]
+                )
             train_it = iter(train)
 
             while True:
                 try:
-                    kl_warmup = meta["kl_warmup"]
                     x = next(train_it)
-                    if step * (kl_warmup) // n_batches < kwargs["kl_wait"]:
-                        kl_coef = jnp.array([0.0])
-                    else:
-                        kl_coef = jnp.array(
-                            [
-                                0.01
-                                ** (step * (kl_warmup) // n_batches - kwargs["kl_wait"])
-                            ]
-                        )
                     key, subkey = jax.random.split(key)
                     model, opt_state, loss = train_step(
                         model,
@@ -265,15 +221,13 @@ def train_node(
                         key=subkey,
                     )
 
-                    meta["kl_warmup"] += 1
-
                     train_loss.append(loss)
                 except StopIteration:
                     break
 
             save(mgr, step + 1, model, opt_state, key, train_it, **meta)
             for x_test in test:
-                key, subkey = jax.random.split(key, x_test.shape[0] + 1)
+                key, subkey = jax.random.split(key)
                 loss = loss_step(
                     model,
                     x_test,
@@ -294,7 +248,7 @@ def train_node(
         meta["done"] = True
         save(
             mgr,
-            epochs + 1,
+            total_iterations + 1,
             model,
             opt_state,
             key,

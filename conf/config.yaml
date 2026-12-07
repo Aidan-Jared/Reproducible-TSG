@@ -1,6 +1,6 @@
 defaults:
   - dataset: stock_short
-  - model: diffusionts
+  - model: node
   - mode: train  #evaluate #,pseudo
   - _self_
 
