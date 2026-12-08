@@ -1,6 +1,6 @@
 defaults:
   - dataset: stock_short
-  - model: node
+  - model: ls4
   - mode: train  #evaluate #,pseudo
   - _self_
 
