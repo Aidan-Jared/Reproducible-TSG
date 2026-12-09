@@ -1,10 +1,9 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from equinox import nn
 from jaxtyping import Array, PRNGKeyArray
 
-from .s4 import _ACTS, S4, Model, S4Model, act
+from .s4 import Model, act
 
 
 class Decoder(eqx.Module):
@@ -12,27 +11,27 @@ class Decoder(eqx.Module):
     decoder: Model
     z_prior: Array
     x_prior: Array
-    sigma: float = eqx.field(static=True)
     activation: str = eqx.field(static=True)
 
     def __init__(
         self,
         z_dim: int,
         in_channels: int,
-        sigma: float,
         activation: str,
+        L: int,
         *,
         key: PRNGKeyArray,
         **kwargs,
     ):
         k1, k2 = jax.random.split(key)
-        self.latent = Model(d_input=z_dim, d_output=z_dim, **kwargs["prior"], key=k1)
+        self.latent = Model(
+            d_input=z_dim, d_output=z_dim, L=L, **kwargs["prior"], key=k1
+        )
         self.decoder = Model(
-            d_input=z_dim, d_output=in_channels, **kwargs["decoder"], key=k2
+            d_input=z_dim, d_output=in_channels, L=L, **kwargs["decoder"], key=k2
         )
 
         self.activation = activation
-        self.sigma = sigma
         self.z_prior = jnp.zeros(z_dim, dtype=jnp.float32)
         self.x_prior = jnp.zeros(in_channels, dtype=jnp.float32)
 
@@ -82,8 +81,8 @@ class Decoder(eqx.Module):
     def __call__(
         self, x: Array, z: Array, aux: Array | None = None, *, key: PRNGKeyArray
     ) -> tuple[Array, Array, Array, Array]:
-        z_input = jnp.concatenate([self.z_prior, z[:-1]], 0)
-        x_input = jnp.concatenate([self.x_prior, x[:-1]], 0)
+        z_input = jnp.vstack([self.z_prior, z[:-1]])
+        x_input = jnp.vstack([self.x_prior, x[:-1]])
 
         prior_mean, prior_std, _ = self.latent(z_input, x_input, key=key)
         dec_mean, dec_std, _ = self.decoder(z_input, x_input, key=key)
@@ -96,7 +95,11 @@ class Encoder(eqx.Module):
 
     def __init__(self, in_channels: int, z_dim: int, *, key: PRNGKeyArray, **kwargs):
         self.latent = Model(
-            d_input=in_channels, d_output=z_dim, **kwargs["posterior"], key=key
+            d_input=in_channels,
+            d_output=z_dim,
+            L=in_channels,
+            **kwargs["posterior"],
+            key=key,
         )
 
     def __call__(self, x: Array, *, key: PRNGKeyArray) -> tuple[Array, Array, Array]:
@@ -112,29 +115,41 @@ class LS4(eqx.Module):
     encoder: Encoder
     decoder: Decoder
     inference: bool
+    L: int = eqx.field(static=True)
 
     def __init__(
         self,
         in_channels: int,
         z_dim: int,
+        L: int,
         *,
         key: PRNGKeyArray,
         **kwargs,
     ):
         k1, k2 = jax.random.split(key)
         self.encoder = Encoder(
-            in_channels=in_channels, z_dim=z_dim, **kwargs["decoder"], key=k1
+            in_channels=in_channels,
+            z_dim=z_dim,
+            L=L,
+            **kwargs["encoder"],
+            key=k1,
         )
         self.decoder = Decoder(
-            in_channels=in_channels, z_dim=z_dim, **kwargs["encoder"], key=k2
+            in_channels=in_channels,
+            z_dim=z_dim,
+            L=L,
+            **kwargs["decoder"],
+            key=k2,
         )
         self.inference = False
+        self.L = L
 
     def __call__(
         self, x: Array, *, key: PRNGKeyArray, inference: bool | None = None
     ) -> tuple[Array, Array, Array, Array, Array, Array] | Array:
         if inference is None:
             inference = self.inference
+        if not inference:
             k1, k2 = jax.random.split(key)
 
             z_post, z_post_mean, z_post_std = self.encoder(x, key=k1)
@@ -150,4 +165,4 @@ class LS4(eqx.Module):
             return x
 
     def noise(self, key: PRNGKeyArray, n: int) -> Array:
-        return jnp.arange(n)
+        return jax.vmap(lambda n: jnp.arange(self.L), out_axes=0)(jnp.arange(n))

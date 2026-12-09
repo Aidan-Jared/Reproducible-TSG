@@ -2,12 +2,16 @@ _target_: src.models.train_ls4
 name: ls4
 lr: 0.001
 weight_decay: 0.0
-epochs: 1 #0000
+epochs: 10000
+factor: 0.5
+patience: 20
+threshold: 0.0001
 batch_size: 128
 eval_iter: 500
 ema_decay: 0.999
+update_interval: 200
+print_every: 100
 
-z_dim: 5
 decoder:
     activation: identity
     prior:

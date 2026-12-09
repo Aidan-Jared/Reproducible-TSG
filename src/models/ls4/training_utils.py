@@ -31,9 +31,9 @@ def kld_gaus(
     )
 
     if sum:
-        loss = 0.5 * jnp.sum(kld_element.flatten(), 1)
+        loss = 0.5 * jnp.sum(kld_element.reshape(kld_element.shape[0], -1), 1)
     else:
-        loss = 0.5 * jnp.mean(kld_element.flatten(), 1)
+        loss = 0.5 * jnp.mean(kld_element.reshape(kld_element.shape[0], -1), 1)
 
     return loss
 
@@ -73,7 +73,7 @@ def loss_step(model: LS4, x: Array, *, key: PRNGKeyArray):
 
 
 @eqx.filter_jit
-def step(
+def train_step(
     model: LS4,
     x: Array,
     optim: GradientTransformationExtraArgs,
@@ -108,10 +108,13 @@ def train_ls4(
         train_ds, batch_size=kwargs["batch_size"], seed=seed, shard=shard
     )
 
-    in_channels = train_ds._data.shape[1]
+    in_channels = train_ds._data.shape[-1]
     z_dim = train_ds._data.shape[-1]
+    L = train_ds._data.shape[1]
     key, subkey = jax.random.split(key)
-    model = eqx.nn.inference_mode(LS4(key=subkey, **kwargs), False)
+    model = eqx.nn.inference_mode(
+        LS4(in_channels=in_channels, z_dim=z_dim, L=L, key=subkey, **kwargs), False
+    )
 
     optim = chain(
         custom_adam(
@@ -121,8 +124,7 @@ def train_ls4(
         reduce_on_plateau(
             factor=kwargs["factor"],
             patience=kwargs["patience"],
-            rtol=kwargs["threshold"],
-            min_scale=kwargs["min_scale"],
+            atol=kwargs["threshold"],
         ),
     )
     ema = EMA(decay=kwargs["ema_decay"])
@@ -145,7 +147,6 @@ def train_ls4(
     (model, ema_params) = shard.replicate(state["models"])
     (opt_state, ema_state) = shard.replicate(state["opt"])
     key = shard.replicate(state["key"])
-
     if start < epochs:
         pbar = tqdm(
             range(start, epochs),
@@ -153,37 +154,34 @@ def train_ls4(
             desc="training",
         )
 
-        train_loss = []
-        train_it = iter(train)
-
         for step in pbar:
+            train_it = iter(train)
+            train_loss = []
             while True:
                 try:
                     x = next(train_it)
                     key, subkey = jax.random.split(key)
-                    model, loss, opt_state = step(
+                    model, loss, opt_state = train_step(
                         model, x, optim, opt_state, key=subkey
                     )
                     train_loss.append(loss)
 
-                    if (step + 1) % kwargs[
-                        "update_interval"
-                    ] == 0 or step + 1 == epochs:
-                        ema_params, ema_state = ema.update(
-                            eqx.filter(model, eqx.is_inexact_array), ema_state
-                        )
-                        save(
-                            mgr,
-                            step + 1,
-                            (model, ema_params),  # ty: ignore[invalid-argument-type]
-                            (opt_state, ema_state),
-                            key,
-                            train_it,
-                            **meta,
-                        )
-                        pbar.set_postfix({"loss": jnp.mean(jnp.array(train_loss))})
                 except StopIteration:
                     break
+            save(
+                mgr,
+                step + 1,
+                (model, ema_params),  # ty: ignore[invalid-argument-type]
+                (opt_state, ema_state),
+                key,
+                train_it,
+                **meta,
+            )
+            pbar.set_postfix({"loss": jnp.mean(jnp.array(train_loss))})
+            if (step + 1) > kwargs["update_interval"] or step + 1 == epochs:
+                ema_params, ema_state = ema.update(
+                    eqx.filter(model, eqx.is_inexact_array), ema_state
+                )
     if not meta.get("done", False):
         meta["done"] = True
         save(

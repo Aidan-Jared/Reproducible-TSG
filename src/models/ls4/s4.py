@@ -18,7 +18,7 @@ _ACTS = {
     "tanh": lambda x, axis: jnp.tanh(x),
     "relu": lambda x, axis: jax.nn.relu(x),
     "sigmoid": lambda x, axis: jax.nn.sigmoid(x),
-    "glu": lambda x, axis: jax.nn.glu(x, axis=axis),
+    "glu": lambda x, axis: jax.nn.glu(x, axis),
 }
 
 
@@ -55,10 +55,10 @@ class LinearActivation(eqx.Module):
         )
 
     def __call__(self, x: Array) -> Array:
-        out = self.layer(x) if self.transposed else jax.vmap(self.layer)(x)
+        x = self.layer(x) if self.transposed else jax.vmap(self.layer)(x)
         if self.activate:
-            out = act(x, self.activation, axis=0 if self.transposed else -1)
-        return out
+            x = act(x, self.activation, axis=0 if self.transposed else -1)
+        return x
 
 
 class DroputNd(eqx.Module):
@@ -97,7 +97,6 @@ class S4(eqx.Module):
     transposed: bool = eqx.field(static=True)
     D: Array
     kernel: SSKernel
-    gate: int | None = eqx.field(static=True)
     hyper_act: str | None = eqx.field(static=True)
     dropout: nn.Dropout | DroputNd
     L: int | None = eqx.field(static=True)
@@ -107,7 +106,7 @@ class S4(eqx.Module):
         self,
         d_model: int,
         d_state: int = 64,
-        l_max: int | None = None,
+        L: int | None = None,
         channels: int = 1,
         dropout: float = 0.0,
         tie_dropout: bool = False,
@@ -115,7 +114,8 @@ class S4(eqx.Module):
         gate: int | None = None,
         transposed: bool = True,
         hyper_act: str | None = None,
-        activation: str = "glu",
+        activation: str = "gelu",
+        postact: str = "glu",
         *,
         key: PRNGKeyArray,
         **kwargs,
@@ -123,7 +123,7 @@ class S4(eqx.Module):
         H = d_model // bottleneck if bottleneck else d_model
         c = channels
         self.transposed = transposed
-        self.L = l_max
+        self.L = L
         self.activation = activation
 
         if bottleneck is not None:
@@ -152,15 +152,15 @@ class S4(eqx.Module):
         k1, k2, k3 = jax.random.split(key, 3)
         self.D = jax.random.normal(k1, (channels, d_model))
 
-        self.kernel = SSKernel(H, d_state, l_max, channels=channels, key=k2, **kwargs)
+        self.kernel = SSKernel(H, d_state, L, channels=channels, key=k2, **kwargs)
 
         self.dropout = DroputNd(dropout) if tie_dropout else nn.Dropout(dropout)
 
         self.output_layer = LinearActivation(
             H * c,
             d_model * (1 if gate is None else gate),
-            transposed,
-            activation=activation,
+            transposed=transposed,
+            activation=postact,
             key=k3,
         )
 
@@ -261,6 +261,7 @@ class S4Model(eqx.Module):
         n_layers: int = 4,
         dropout: float = 0.2,
         prenorm: bool = False,
+        L: int | None = None,
         *,
         key: PRNGKeyArray,
         **kwargs,
@@ -273,7 +274,9 @@ class S4Model(eqx.Module):
         self.n_layers = n_layers
 
         def make_block(k):
-            s4_layer = S4(d_model, d_state, dropout=dropout, transposed=True, key=k)
+            s4_layer = S4(
+                d_model, d_state, L=L, dropout=dropout, transposed=True, key=k
+            )
             norm = nn.LayerNorm(d_model)
             drop_layer = nn.Dropout(dropout)
             return (s4_layer, norm, drop_layer)
@@ -285,7 +288,7 @@ class S4Model(eqx.Module):
         x = jax.vmap(self.encoder)(x).T
         params, static = eqx.partition(self.layers, eqx.is_inexact_array)
 
-        norm_ = lambda norm, z: jax.vmap(norm, in_axes=1, out_axes=1)
+        norm_ = lambda norm, z: jax.vmap(norm, in_axes=1, out_axes=1)(z)
 
         def forward(x, inp):
             p, k = inp
@@ -349,6 +352,7 @@ class Model(eqx.Module):
         d_input: int,
         d_state: int,
         d_output: int,
+        L: int,
         d_model: int = 256,
         n_layers: int = 4,
         dropout: float = 0.2,
@@ -364,12 +368,12 @@ class Model(eqx.Module):
 
         self.encoder = nn.Linear(d_input, d_model, key=k1)
         self.backbone = S4Model(
-            d_model, d_state, d_model, n_layers, dropout, key=k2, **kwargs
+            d_model, d_state, d_model, n_layers, dropout, L=L, key=k2, **kwargs
         )
         self.linear = nn.Linear(d_model, d_output, key=k3)
 
-        self.mean = S4(d_output, d_state, transposed=True, key=k4, **kwargs)
-        self.log_std = S4(d_output, d_state, transposed=True, key=k5, **kwargs)
+        self.mean = S4(d_output, d_state, L=L, transposed=True, key=k4, **kwargs)
+        self.log_std = S4(d_output, d_state, L=L, transposed=True, key=k5, **kwargs)
         self.aux = aux
         if aux:
             k1, k2 = jax.random.split(key)

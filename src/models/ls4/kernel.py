@@ -46,7 +46,7 @@ def _w(inv_w_real: Array, w_imag: Array, real_type: str) -> Array:
         r = -jax.nn.softplus(inv_w_real)
     else:
         raise NotImplementedError(real_type)
-    return r + jnp.imag(1) * w_imag
+    return r + 1j * w_imag
 
 
 def cauchy_naive(v: Array, z: Array, w: Array) -> Array:
@@ -83,8 +83,8 @@ def _step_linear(p: dict[str, Array], u: Array, state: Array, N: int) -> Array:
     if state.shape[-1] == N:
         q = p
         cf = lambda a, b, s: jnp.einsum(
-            "rhn,rhm,...hm->...hn", _conj(a), _conj(b), _conj(s)[..., :N]
-        )
+            "rhn,rhm,...hm->...hn", _conj(a), _conj(b), _conj(s)
+        )[..., :N]
     else:
         q = {k: _conj(v) for k, v in p.items()}
         cf = lambda a, b, s: jnp.einsum("rhn,rhm,...hm->...hn", a, b, s)
@@ -104,10 +104,11 @@ def _descretize(p: dict[str, Array], H: int, N: int) -> tuple[Array, Array]:
 
 
 def _c_tilde(C: Array, dA: Array, L: int) -> Array:
-    C_ = _conj(C)
-    dA_L = jnp.linalg.matrix_power(dA, L)
+    N = C.shape[-1]
+    C_ = _conj(C)  # (c, h, 2N)
+    dA_L = jnp.linalg.matrix_power(dA, L)  # dA: (h, 2N, 2N)
     prod = jnp.einsum("hmn,chn->chm", jnp.swapaxes(dA_L, -1, -2), C_)
-    return (C_ - prod)[..., :None]
+    return (C_ - prod)[..., :N]
 
 
 class SSKernelNPLR(eqx.Module):
@@ -115,7 +116,6 @@ class SSKernelNPLR(eqx.Module):
     log_dt: Array
     B: Array
     P: Array
-    w: Array
     inv_w_real: Array | None
     w_imag: Array
     L: int = eqx.field(static=True)
@@ -159,8 +159,6 @@ class SSKernelNPLR(eqx.Module):
         self.inv_w_real = inv_w_real
         self.w_imag = w.imag
 
-        self.w = _w(self.inv_w_real, self.w_imag, self.real_type)  # ty: ignore[invalid-argument-type]
-
         self.L = L
         self.N = N
         self.H = H
@@ -186,28 +184,28 @@ class SSKernelNPLR(eqx.Module):
 
         Q = P.conj()
 
-        # w = _w(self.inv_w_real, self.w_imag, self.real_type)
+        w = _w(self.inv_w_real, self.w_imag, self.real_type)  # ty: ignore[invalid-argument-type]
 
         omega = jnp.exp(
-            jnp.imag(2) * jnp.pi * jnp.arange(descrete_L // 2 + 1) / descrete_L
-        ).astype(self.w.dtype)
+            -2j * jnp.pi * jnp.arange(descrete_L // 2 + 1) / descrete_L
+        ).astype(w.dtype)
 
         z = 2 * (1 - omega) / (1 + omega)
 
         B = jnp.tile(B, (1, self.broadcast, 1))
         P = jnp.tile(P, (1, self.broadcast, 1))
         Q = jnp.tile(Q, (1, self.broadcast, 1))
-        w = jnp.tile(self.w, (self.broadcast, 1))
+        w = jnp.tile(w, (self.broadcast, 1))
 
         if self.bandlimit is not None:
-            freqs = dt[:None] / rate * (jnp.abs(w.imag) / (2 * jnp.pi))
+            freqs = dt[:, None] / rate * (jnp.abs(w.imag) / (2 * jnp.pi))
             C = C * (freqs < self.bandlimit * 0.5)
 
         if state is not None:
             s = _conj(state) if state.shape[-1] == self.N else state
 
             sA = s * _conj(w) - jnp.einsum("bhm,rhm,rhn->bhn", s, _conj(Q), _conj(P))
-            s = (s / dt[:, None] + sA / 2)[..., : self.B]
+            s = (s / dt[:, None] + sA / 2)[..., : self.N]
             B = jnp.concatenate([s, B], -3)
 
         w = w * dt[:, None]
@@ -234,16 +232,23 @@ class SSKernelNPLR(eqx.Module):
 
         k_f = k_f * 2 / (1 + omega)
 
-        k = jnp.fft.ifft(k_f, n=descrete_L)[..., : self.L]
+        k = jnp.fft.irfft(k_f, n=descrete_L)[..., :L]
         k_state = k[:-1] if state is not None else None
         return k[-1], k_state
 
-    def setup_step(self) -> tuple[Array, Array]:
+    def setup_step(self) -> tuple[Array, Array, Array]:
+        w = _w(self.inv_w_real, self.w_imag, self.real_type)  # ty: ignore[invalid-argument-type]
         p = _linear_params(
-            self.w, _r2c(self.P), _r2c(self.B), self.log_dt, self.broadcast, self.rank
+            w, _r2c(self.P), _r2c(self.B), self.log_dt, self.broadcast, self.rank
         )
 
-        return _descretize(p, self.H, self.N)
+        dA, dB = _descretize(p, self.H, self.N)
+
+        C_ = _conj(_r2c(self.C))
+        dA_L = jnp.linalg.matrix_power(dA, self.L)
+        I = jnp.eye(dA.shape[-1], dtype=dA.dtype)
+        dC = jnp.linalg.solve(I - jnp.swapaxes(dA_L, -1, -2), C_[..., None])[..., 0]
+        return dA, dB, dC
 
 
 def step(
@@ -261,7 +266,7 @@ def labels(params: PyTree):
         name = getattr(path[-1], "name", None)
         return "ssm" if name in SSM else "regular"
 
-    return jax.tree_util.tree_flatten_with_path(f, params)
+    return jax.tree_util.tree_map_with_path(f, params)
 
 
 optim = lambda lr, wd: multi_transform(
@@ -273,7 +278,7 @@ def transition(measure: str, N: int) -> tuple[Array, Array]:
     """A, B transition matrices for different measures"""
     # Legendre (translated)
     if measure == "legt":
-        Q = jnp.arange(N, dtype=jnp.float64)
+        Q = jnp.arange(N, dtype=jnp.float32)
         R = (2 * Q + 1) ** 0.5
         j, i = jnp.meshgrid(Q, Q)
         A = R[:, None] * jnp.where(i < j, (-1.0) ** (i - j), 1) * R[None, :]
@@ -285,7 +290,7 @@ def transition(measure: str, N: int) -> tuple[Array, Array]:
         B *= 0.5
     # Legendre (scaled)
     elif measure == "legs":
-        q = jnp.arange(N, dtype=jnp.float64)
+        q = jnp.arange(N, dtype=jnp.float32)
         col, row = jnp.meshgrid(q, q)
         r = 2 * q + 1
         M = -(jnp.where(row >= col, r, 0) - jnp.diag(q))
@@ -294,7 +299,7 @@ def transition(measure: str, N: int) -> tuple[Array, Array]:
         B = jnp.diag(T)[:, None]
     elif measure == "legsd":
         # Essentially equivalent to S4D-LegS
-        q = jnp.arange(N, dtype=jnp.float64)
+        q = jnp.arange(N, dtype=jnp.float32)
         col, row = jnp.meshgrid(q, q)
         r = 2 * q + 1
         M = -(jnp.where(row >= col, r, 0) - jnp.diag(q))
@@ -310,16 +315,16 @@ def transition(measure: str, N: int) -> tuple[Array, Array]:
         A = 2 * jnp.pi * (-jnp.diag(d, 1) + jnp.diag(d, -1))
         A = A - 0.5 * jnp.eye(N)
         B = jnp.zeros(N)
-        B[0::2] = 2**0.5
-        B[0] = 1
+        B = B.at[0::2].set(2**0.5)
+        B = B.at[0].set(1)
         B = B[:, None]
     elif measure in ["fourier", "fout"]:
         freqs = jnp.arange(N // 2)
         d = jnp.stack([jnp.zeros(N // 2), freqs], axis=-1).reshape(-1)[1:]
         A = jnp.pi * (-jnp.diag(d, 1) + jnp.diag(d, -1))
         B = jnp.zeros(N)
-        B[0::2] = 2**0.5
-        B[0] = 1
+        B = B.at[0::2].set(2**0.5)
+        B = B.at[0].set(1)
 
         # Subtract off rank correction - this corresponds to the other endpoint u(t-1) in this case
         A = A - B[:, None] * B[None, :]
@@ -366,24 +371,24 @@ def nplr(
 
     w_re = jnp.mean(jnp.diag(AP), -1, keepdims=True)
 
-    w_im, V = jnp.linalg.eigh(AP * jnp.imag(-1))
+    w_im, V = jnp.linalg.eigh(AP * -1j)
 
-    w: Array = w_re + jnp.imag(1) * w_im
+    w: Array = w_re + 1j * w_im
 
-    _, idx = jnp.sort(w.imag)
+    idx = jnp.argsort(w.imag)
 
     w_sorted = w[idx]
     V_sorted: Array = V[:, idx]
     V = V_sorted[:, : N // 2]
     w = w_sorted[: N // 2]
-    if jnp.abs(w[-1]) > 1e-4:
+    if jnp.abs(w[-1]) < 1e-4:
         V = V.at[:, -1].set(0)
         V = V.at[0, -1].set(2**-0.5)
-        V = V.at[1, -1].set(2**-0.5 * jnp.imag(1))
+        V = V.at[1, -1].set(2**-0.5 * 1j)
     _AP = (V * w[..., None, :]) @ jnp.swapaxes(V.conj(), -1, -2)
     V_inv = V.conj().transpose(-1, -2)
 
-    B = contract("ij, j -> i", V_inv, B)
+    B = contract("ij, j -> i", V_inv, B.squeeze(1))
     P = contract("ij, ...j -> ...i", V_inv, P)
 
     return w, P, B, V
@@ -417,58 +422,25 @@ def combination(
 ) -> tuple[Array, Array, Array, Array]:
     measures_l = combinations.get(measures, [measures])
     w, P, B, V = zip(
-        *[ssm(measure, N, R, S // len(measures), **ssm_args) for measure in measures_l]
+        *[
+            ssm(measure, N, R, S // len(measures_l), **ssm_args)
+            for measure in measures_l
+        ]
     )
 
     return (
         jnp.concatenate(w, 0),
-        jnp.concatenate(P, 0),
+        jnp.concatenate(P, 1),
         jnp.concatenate(B, 0),
         jnp.concatenate(V, 0),
     )
-
-
-def power(L: int, A: Array, v: Array | None = None) -> tuple[Array, Array | None]:
-    I = jnp.eye(A.shape[-1])
-
-    powers = [A]
-    l = 1
-
-    def f(carry):
-        l, p, i, l1 = carry
-        if l % 2 == 1:
-            i = p[-1] @ i
-        l //= 2
-        l1 *= 2
-        p.append(p[-1] @ p[-1])
-        return l, p, i, l1
-
-    L, powers, I, l = jax.lax.while_loop(lambda c: c[0] == 0, f, (L, powers, I, l))
-
-    if v is None:
-        return I, None
-
-    k = v.shape[-1] - l
-
-    v_ = powers.pop() @ v[..., l:]
-    v = v[..., :l]
-    v = v.at[..., :k].add(v_)
-
-    def f1(carry):
-        V, p = carry
-        V = rearrange(v, "... (z l) -> ... z l", z=2)
-        V = V[..., 0, :] + p.pop() @ V[..., 1, :]
-        return (V, p)
-
-    v, _ = jax.lax.while_loop(lambda c: c[0].shape[-1] > 1, f1, (v, powers))
-
-    return I, v.squeeze(-1)
 
 
 class SSKernel(eqx.Module):
     kernel: SSKernelNPLR
     N: int = eqx.field(static=True)
     H: int = eqx.field(static=True)
+    L: int = eqx.field(static=True)
     channels: int = eqx.field(static=True)
     n_ssm: int = eqx.field(static=True)
 
@@ -495,39 +467,38 @@ class SSKernel(eqx.Module):
 
         w, P, B, V = combination(measure, self.N, rank, self.n_ssm, **kwargs)
 
+        L = self.L = L if L is not None else 0
+
         if deterministic:
             log_dt = jnp.exp(jnp.linspace(jnp.log(dt_min), jnp.log(dt_max), H))
-            C = jnp.zeros((channels, H, rank, self.n_ssm), dtype=jnp.float32)
-            C[:, :, :1] = 1.0
-            C = contract("hmn, chn -> chm", V.conj().transpose(-1, -2), C)
+            C = jnp.zeros((channels, H, N), dtype=jnp.complex64)
+            C = C.at[:, :, :1].set(1.0)
+            contract("hmn,chn->chm", V.conj().swapaxes(-1, -2), C)
         else:
-            log_dt = jax.random.normal(key, (self.H,)) * (
+            k1, k2 = jax.random.split(key)
+            log_dt = jax.random.uniform(k1, (self.H,)) * (
                 jnp.log(dt_max) - jnp.log(dt_min)
             ) + jnp.log(dt_min)
+            C = jax.random.normal(
+                k2, (channels, self.H, self.N // 2), dtype=jnp.complex64
+            )
 
         B = repeat(B, "t n -> (v t) n", v=self.n_ssm // B.shape[-2])
         P = repeat(P, "r t n -> r (v t) n", v=self.n_ssm // P.shape[-2])
         w = repeat(w, "t n -> (v t) n", v=self.n_ssm // w.shape[-2])
 
-        self.kernel = SSKernelNPLR(
-            w,
-            P,
-            B,
-            C,
-            log_dt,
-            L=L,  # ty: ignore[invalid-argument-type]
-        )
+        self.kernel = SSKernelNPLR(w, P, B, C, log_dt, L=L)
 
     def __call__(
-        self, state: Array | None = None, L: int | None = None, rate: int | None = None
+        self,
+        state: Array | None = None,
+        L: int | None = None,
+        rate: float | None = 1.0,
     ) -> tuple[Array, Array | None]:
         return self.kernel(state=state, L=L, rate=rate)  # ty: ignore[invalid-argument-type]
 
     def forward_state(self, u: Array, state: Array) -> Array:
-        (
-            dA,
-            dB,
-        ) = self.kernel.setup_step()
+        (dA, dB, _) = self.kernel.setup_step()
 
         conj = state.shape[-1] != dA.shape[-1]
 
