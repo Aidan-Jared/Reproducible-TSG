@@ -86,11 +86,11 @@ def main(cfg: DictConfig) -> None:
     if cfg.mode.name == "train":
         # combine model and checkpoint configuration into one dictionary:
         checkpoint_cfg = OmegaConf.to_container(cfg.checkpoint, resolve=True)
-        model_cfg.update(checkpoint_cfg)
+        model_cfg.update(checkpoint_cfg)  # ty: ignore[no-matching-overload]
 
         # Loading train / validation subsets
-        train_ds = Dataset(**data, split="train")
-        valid_ds = Dataset(**data, split="valid")
+        train_ds = Dataset(**data, split="train")  # ty: ignore[invalid-argument-type]
+        valid_ds = Dataset(**data, split="valid")  # ty: ignore[invalid-argument-type]
 
         # split the seed key so training and generation use independent randomness
         key = jax.random.PRNGKey(cfg.seed)
@@ -104,7 +104,7 @@ def main(cfg: DictConfig) -> None:
 
         # time the training run
         start = time()
-        model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)
+        model = train_fn(train_ds, valid_ds, seed=cfg.seed, key=subkey1, **model_cfg)  # ty: ignore[invalid-argument-type]
         end = time()
 
         training_time = end - start

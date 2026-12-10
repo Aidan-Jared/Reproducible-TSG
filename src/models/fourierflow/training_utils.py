@@ -6,8 +6,9 @@ from optax import GradientTransformationExtraArgs, adam
 from optax.schedules import exponential_decay
 from tqdm import tqdm
 
-from src.models import make_manager, restore, save
-from src.utils import Dataset, Sharding, dataloader
+from src.models.utils import make_manager, restore, save
+from src.utils import Sharding
+from src.utils.data import Dataset, dataloader
 
 from .fourierflow import FourierFlow, fit_normalizer
 
@@ -61,6 +62,7 @@ def train_fourierflow(
         FourierFlow(
             fft_size=train_ds.seq_length,  # ty: ignore[invalid-argument-type]
             in_size = train_ds.seq_length // 2,  # ty: ignore[unsupported-operator]
+            channels = train_ds._data.shape[-1],
             n_flows=kwargs["n_flows"],
             hidden=kwargs["hidden"],
             key=subkey,
