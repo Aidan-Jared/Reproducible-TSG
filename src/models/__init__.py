@@ -4,6 +4,8 @@ import sys
 sys.path.insert(0, os.getcwd())
 
 from .diffusionTS import train_diffusionTS
+from .fourierflow import train_fourierflow
+from .ls4 import train_ls4
 from .n_ode import train_node
 from .pseudo import run_generators
 from .timegan import TimeGAN, train_TimeGAN
@@ -24,5 +26,7 @@ __all__ = [
     "train_TimeGAN",
     "train_TimeVAE",
     "train_diffusionTS",
+    "train_fourierflow",
+    "train_ls4",
     "train_node",
 ]
