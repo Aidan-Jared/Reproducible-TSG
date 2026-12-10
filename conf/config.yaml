@@ -1,6 +1,6 @@
 defaults:
   - dataset: stock_short
-  - model: ls4
+  - model: fourierflow
   - mode: train  #evaluate #,pseudo
   - _self_
 
