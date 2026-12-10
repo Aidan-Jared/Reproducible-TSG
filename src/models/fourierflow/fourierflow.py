@@ -82,87 +82,83 @@ class SpectralFilter(eqx.Module):
         return self._join(z1, (z2 - mu) * jnp.exp(-sig), flip)
 
 
-# class AttentionNet(eqx.Module):
-#     cell: nn.LSTMCell
-#     rnn_out: nn.Linear
-#     net: nn.MLP
+class AttentionNet(eqx.Module):
+    cell: nn.LSTMCell
+    rnn_out: nn.Linear
+    net: nn.MLP
 
-#     def __init__(self, in_size: int, hidden: int, out_size: int, *, key: PRNGKeyArray):
-#         ks = jax.random.split(key, 3)
-#         self.cell = nn.LSTMCell(input_size=1, hidden_size=20, key=ks[0])
-#         self.rnn = nn.Linear(in_features=20, out_features=1, key=ks[1])
+    def __init__(self, in_size: int, hidden: int, out_size: int, *, key: PRNGKeyArray):
+        ks = jax.random.split(key, 3)
+        self.cell = nn.LSTMCell(input_size=1, hidden_size=20, key=ks[0])
+        self.rnn = nn.Linear(in_features=20, out_features=1, key=ks[1])
 
-#         self.net = nn.MLP(
-#             in_size,
-#             out_size,
-#             width_size=hidden,
-#             depth=2,
-#             activation=jax.nn.sigmoid,
-#             key=ks[2],
-#         )
+        self.net = nn.MLP(
+            in_size,
+            out_size,
+            width_size=hidden,
+            depth=2,
+            activation=jax.nn.sigmoid,
+            key=ks[2],
+        )
 
-#     def __call__(self, x: Array):
-#         def f(carry, x_t):
-#             h, c = self.cell(x_t, carry)
-#             return (h, c), h
+    def __call__(self, x: Array):
+        def f(carry, x_t):
+            h, c = self.cell(x_t, carry)
+            return (h, c), h
 
-#         init = (jnp.zeros(self.cell.hidden_size), jnp.zeros(self.cell.hidden_size))
+        init = (jnp.zeros(self.cell.hidden_size), jnp.zeros(self.cell.hidden_size))
 
-#         _, hs = jax.lax.scan(f, init, x[:, None])
+        _, hs = jax.lax.scan(f, init, x[:, None])
 
-#         return self.net(hs)
+        return self.net(hs)
 
 
-# class AttentionFilter(eqx.Module):
-#     in_size: int = eqx.field(static=True)
-#     out_size: int = eqx.field(static=True)
-#     sig_net: AttentionNet
-#     mu_net: AttentionNet
+class AttentionFilter(eqx.Module):
+    in_size: int = eqx.field(static=True)
+    out_size: int = eqx.field(static=True)
+    sig_net: AttentionNet
+    mu_net: AttentionNet
 
-#     def __init__(
-#         self,
-#         d: int,
-#         in_size: int,
-#         FFT: int,
-#         hidden: int,
-#         flip: bool = False,
-#         *,
-#         key: PRNGKeyArray,
-#     ):
-#         if FFT:
-#             out_size = d - in_size + 1
-#             pz_size = d + 1
-#         else:
-#             out_size = d - in_size
-#             pz_size = d
-#         if flip:
-#             in_size, out_size = out_size, in_size
-#         self.out_size = out_size
-#         self.in_size = in_size
+    def __init__(
+        self,
+        d: int,
+        in_size: int,
+        FFT: int,
+        hidden: int,
+        flip: bool = False,
+        *,
+        key: PRNGKeyArray,
+    ):
+        if FFT:
+            in_size = out_size = d - in_size + 1
+        else:
+            in_size = out_size = d - in_size
+        if flip:
+            in_size, out_size = out_size, in_size
+        self.out_size = out_size
+        self.in_size = in_size
 
-#         k1, k2 = jax.random.split(key)
+        k1, k2 = jax.random.split(key)
 
-#         self.sig_net = AttentionNet(in_size, hidden, out_size, key=k1)
-#         self.mu_net = AttentionNet(in_size, hidden, out_size, key=k2)
+        self.sig_net = AttentionNet(in_size, hidden, out_size, key=k1)
+        self.mu_net = AttentionNet(in_size, hidden, out_size, key=k2)
 
-#     def ___call__(self, x: Array, flip: bool = False):
-#         x1 = x[: self.in_size]
-#         x2 = x[self.in_size :]
+    def _split(self, x: Array, flip: bool) -> tuple[Array, Array]:
+        a, b = x[: self.in_size], x[self.in_size :]
+        return (b, a) if flip else (a, b)
 
-#         if flip:
-#             x2, x1 = x1, x2
+    def _join(self, a: Array, b: Array, flip: bool) -> Array:
+        return jnp.concatenate([b, a] if flip else [a, b])
 
-#         sig = self.sig_net(x).reshape(-1, self.out_size)
+    def ___call__(self, x: Array, flip: bool = False):
+        x1, x2 = self._split(x, flip)
 
-#         mu = self.mu_net(x).reshape(-1, self.out_size)
-#         z1 = x1
-#         z2 = x2 * jnp.exp(sig) + mu
-#         if flip:
-#             z2, z1 = z1, z2
+        sig = jax.vmap(self.sig_net, in_axes=1, out_axes=1)(x1)
+        mu = jax.vmap(self.mu_net, in_axes=1, out_axes=1)(x1)
 
-#         z_hat = jnp.concatenate([z1, z2], -1)
+        z = self._join(x1, x2 * jnp.exp(sig) + mu, flip)
 
-#         return z_hat, log_pz, jnp.sum(sig, -1)
+        return z, norm.logpdf(z).sum(), sig.sum()
 
 
 class DFT(eqx.Module):
@@ -179,8 +175,8 @@ class DFT(eqx.Module):
 
 
 class FourierFlow(eqx.Module):
-    bijectors: PyTree[SpectralFilter]
-    transform: DFT
+    bijectors: PyTree[SpectralFilter | AttentionFilter]
+    transform: DFT | None
     fft_size: int = eqx.field(static=True)
     FFT: bool = eqx.field(static=True)
     flips: list[bool] = eqx.field(static=True)
@@ -198,6 +194,7 @@ class FourierFlow(eqx.Module):
         fft_size: int,
         n_flows: int,
         FFT: bool = True,
+        layer: str = "spectral",
         flip=True,
         *,
         key: PRNGKeyArray,
@@ -207,14 +204,23 @@ class FourierFlow(eqx.Module):
         self.flips = [flip and bool(i % 2) for i in range(n_flows)]
         keys = jax.random.split(key, n_flows)
 
-        self.bijectors = [
-            SpectralFilter(
-                fft_size, in_size, FFT, hidden=hidden, flip=self.flips[i], key=ky
-            )
-            for i, ky in enumerate(keys)
-        ]
+        if layer == "spectral":
+            self.bijectors = [
+                SpectralFilter(
+                    fft_size, in_size, FFT, hidden=hidden, flip=self.flips[i], key=ky
+                )
+                for i, ky in enumerate(keys)
+            ]
 
-        self.transform = DFT(fft_size)
+        elif layer == "attention":
+            self.bijectors = [
+                AttentionFilter(
+                    fft_size, in_size, FFT, hidden=hidden, flip=self.flips[i], key=ky
+                )
+                for i, ky in enumerate(keys)
+            ]
+
+        self.transform = DFT(fft_size) if FFT else None
         self.FFT = FFT
         self.inference = False
         self.dim = fft_size + (int(FFT) * 2)
@@ -226,10 +232,11 @@ class FourierFlow(eqx.Module):
 
         for f, layer in zip(reversed(self.flips), reversed(self.bijectors)):
             x = layer.inverse(x, flip=f)
-
-        x = x * self.sig + self.mu
-
-        return self.transform.inverse(x) if self.FFT else x
+        return (
+            self.transform.inverse(x * self.sig + self.mu)
+            if self.FFT and self.transform is not None
+            else x
+        )
 
     def noise(self, key: PRNGKeyArray, n: int) -> Array:
         """
@@ -255,8 +262,9 @@ class FourierFlow(eqx.Module):
             inference = self.inference
 
         if not inference:
-            if self.FFT:
+            if self.FFT and self.transform is not None:
                 x = jax.lax.stop_gradient(self.transform(x))
+
                 x = (x - self.mu) / self.sig
 
             log_jacobs = jnp.zeros(1)
@@ -271,12 +279,14 @@ class FourierFlow(eqx.Module):
 
 
 def fit_normalizer(model: FourierFlow, X_train: Array) -> FourierFlow:
-    S = jax.vmap(model.transform)(X_train)
-    mean = S.mean(0)
-    std = S.std(0, ddof=1)
-    std = jnp.where(std < 1e-8, 1.0, std)
-    return eqx.tree_at(
-        lambda m: (m.mu, m.sig),
-        model,
-        (jax.lax.stop_gradient(mean), jax.lax.stop_gradient(std)),
-    )
+    if model.transform is not None:
+        S = jax.vmap(model.transform)(X_train)
+        mean = S.mean(0)
+        std = S.std(0, ddof=1)
+        std = jnp.where(std < 1e-8, 1.0, std)
+        model = eqx.tree_at(
+            lambda m: (m.mu, m.sig),
+            model,
+            (jax.lax.stop_gradient(mean), jax.lax.stop_gradient(std)),
+        )
+    return model

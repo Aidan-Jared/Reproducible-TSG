@@ -61,10 +61,12 @@ def train_fourierflow(
     model = eqx.nn.inference_mode(
         FourierFlow(
             fft_size=train_ds.seq_length,  # ty: ignore[invalid-argument-type]
-            in_size = train_ds.seq_length // 2,  # ty: ignore[unsupported-operator]
-            channels = train_ds._data.shape[-1],
+            in_size=train_ds.seq_length // 2,  # ty: ignore[unsupported-operator]
+            channels=train_ds._data.shape[-1],
             n_flows=kwargs["n_flows"],
             hidden=kwargs["hidden"],
+            FFT=kwargs["FFT"],
+            layer=kwargs["layer"],
             key=subkey,
         ),
         False,
