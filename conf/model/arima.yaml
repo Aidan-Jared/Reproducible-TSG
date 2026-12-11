@@ -1,0 +1,5 @@
+_target_: src.classical.arima.train_ARIMA
+name: ARIMA
+max_p: 5
+max_q: 5
+start: anchor
